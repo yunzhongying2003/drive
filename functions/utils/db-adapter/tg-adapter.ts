@@ -260,12 +260,90 @@ export class TGAdapter extends BaseAdapter {
       return failResponse(`Metadata not found for key: ${key}`, 404);
     }
 
+    // 频道内 >20MB 的完整文件：经 FSB 流式读取
+    if (metadata.tgStream) {
+      return await this.getStreamFile(key, req, metadata);
+    }
+
     // 检查是否为分片合并文件（依据 metadata.chunkInfo）
     if (metadata.chunkInfo && isChunk) {
       return await this.getMergedFile(key, req, metadata, value);
     }
 
     return await this.getSingleFile(key, req, metadata);
+  }
+
+  /**
+   * 经 FSB（TG-FileStreamBot，MTProto）流式读取频道内的完整大文件。
+   * - 链接用 HMAC-SHA256(FSB_SECRET, "<messageId>:<exp>") 签名
+   * - 透传 Range，支持拖动播放
+   * - FSB 所在机器休眠唤醒期间（502/503/504 或连接失败）自动重试，最多约 40 秒
+   */
+  private async getStreamFile(
+    key: string,
+    req: Request | undefined,
+    metadata: FileMetadata
+  ): Promise<Response> {
+    const base = (this.env.FSB_URL || "").replace(/\/+$/, "");
+    const secret = this.env.FSB_SECRET || "";
+    const stream = metadata.tgStream!;
+    if (!base || !secret) {
+      return failResponse("FSB is not configured (FSB_URL / FSB_SECRET)", 503);
+    }
+
+    const exp = Math.floor(Date.now() / 1000) + 6 * 3600;
+    const sig = await hmacSha256Hex(secret, `${stream.messageId}:${exp}`);
+    const url = `${base}/stream/${stream.messageId}?exp=${exp}&sig=${sig}`;
+
+    const range = req?.headers.get("Range") || null;
+    const init: RequestInit = range ? { headers: { Range: range } } : {};
+
+    const deadline = Date.now() + 40_000;
+    let resp: Response | null = null;
+    let lastError = "";
+    while (true) {
+      try {
+        resp = await fetch(url, init);
+        if (![502, 503, 504].includes(resp.status)) break;
+        lastError = `FSB status ${resp.status}`;
+        const retryAfter = Number(resp.headers.get("Retry-After") || "0");
+        await resp.body?.cancel();
+        resp = null;
+        if (Date.now() >= deadline) break;
+        const waitMs = Math.min(Math.max(retryAfter * 1000, 2000), 5000);
+        await new Promise((r) => setTimeout(r, waitMs));
+      } catch (e: any) {
+        lastError = e?.message || String(e);
+        resp = null;
+        if (Date.now() >= deadline) break;
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+
+    if (!resp) {
+      return failResponse(`FSB unavailable (waking up?): ${lastError}`, 503);
+    }
+    if (!resp.ok) {
+      return failResponse(`FSB error ${resp.status} for key: ${key}`, resp.status as any);
+    }
+
+    const ext = key.substring(key.lastIndexOf(".") + 1);
+    const headers = new Headers();
+    headers.set(
+      "Content-Type",
+      stream.mimeType || resp.headers.get("Content-Type") || getContentTypeByExt(ext)
+    );
+    headers.set("Content-Disposition", encodeContentDisposition(metadata.fileName));
+    headers.set("Accept-Ranges", "bytes");
+    // 大文件不进 Cloudflare 缓存，避免整文件回源消耗 FSB 出站流量
+    headers.set("Cache-Control", "private, no-store, max-age=0");
+    headers.set("X-OtterHub-Stream", "fsb");
+    const contentRange = resp.headers.get("Content-Range");
+    const contentLength = resp.headers.get("Content-Length");
+    if (contentRange) headers.set("Content-Range", contentRange);
+    if (contentLength) headers.set("Content-Length", contentLength);
+
+    return new Response(resp.body, { status: resp.status, headers });
   }
 
   /**
@@ -585,4 +663,17 @@ export class TGAdapter extends BaseAdapter {
       };
     }
   }
+}
+
+async function hmacSha256Hex(secret: string, data: string): Promise<string> {
+  const enc = new TextEncoder();
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(data));
+  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

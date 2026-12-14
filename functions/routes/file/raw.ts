@@ -30,6 +30,11 @@ rawRoutes.get('/:key', async (c) => {
 
     const resp = await db.get(key, c.req.raw);
 
+    // FSB 流式大文件：不写缓存（否则会整文件回源）
+    if (resp.headers.get("X-OtterHub-Stream")) {
+      return resp;
+    }
+
     // Only cache public files
     if (!isPrivate) {
       if (resp.status === 200) {
