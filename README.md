@@ -70,6 +70,8 @@ OtterHub 是一个 **为个人使用场景定制** 的私人云盘方案：
   - NSFW 图片客户端检测（nsfw.js），安全模式下自动遮罩
 - **基础管理功能**：批量下载 / 删除，搜索 / 收藏 / 排序 / 标签
 - **Telegram 频道上传**：频道 / 群内发送 ≤20MB 文件后自动注册到 OtterHub，并可回复直链
+- **频道大文件流式播放（可选）**：频道内 >20MB 的文件自动收录，由配套的 [FSB](https://github.com/yunzhongying2003/fsb)（MTProto）以 Range 流式提供，详见下文「6. （可选）大文件流式播放（FSB）」
+- **外部播放器**：视频可一键用 VLC / PotPlayer / MX Player / Infuse / IINA 等打开（电脑和手机均支持），解决浏览器播放 H.265 卡顿的问题
 - **AI 图片分析**：网页端上传图片后可自动生成简要描述，便于图片检索（需配置 Workers AI binding，可在设置页关闭）
 
 ---
@@ -172,7 +174,7 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 ```
 
 > [!NOTE]
-> **仅支持 ≤20MB 文件上传**，超过 20MB 的文件请使用 OtterHub 网页端上传以支持分片上传。
+> Bot API 只能下载 ≤20MB 的文件。超过 20MB 的文件，可用网页端分片上传；或按下文第 6 步部署 FSB 后直接发到频道，由 FSB 流式提供。
 
 </details>
 
@@ -193,6 +195,29 @@ curl "https://api.telegram.org/bot<YOUR_BOT_TOKEN>/getWebhookInfo"
 ### 5. 重新部署
 
 回到部署页面重试部署，让环境变量和 KV 绑定生效。
+
+### 6. （可选）大文件流式播放（FSB）
+
+配套仓库 **[yunzhongying2003/fsb](https://github.com/yunzhongying2003/fsb)**（基于 TG-FileStreamBot，AGPL-3.0）通过 MTProto 读取频道内的完整大文件，支持 Range 拖动播放。两者的关系：
+
+- OtterHub 的 Webhook 收到频道中 >20MB 的文件时，只登记元数据（消息 ID），不下载文件。
+- 网页播放或下载时，OtterHub 用 `HMAC-SHA256(FSB_SECRET, "<消息ID>:<exp>")` 生成签名链接，向 FSB 取流并透传 Range。
+- 用外部播放器打开时，OtterHub 先签发 12 小时有效的免登录链接（`/play/...`），播放器访问后 302 直连 FSB，不经 Worker 中转。
+
+启用步骤：
+
+1. 按 fsb 仓库的 [DEPLOY.zh.md](https://github.com/yunzhongying2003/fsb/blob/main/DEPLOY.zh.md) 用 Docker 部署 FSB，并让它的 bot 成为存储频道（`TG_CHAT_ID`）的管理员。
+2. 在 Pages 项目中添加环境变量：
+   ```env
+   FSB_URL=https://你的FSB地址      # 末尾不带 /
+   FSB_SECRET=与 FSB 的 STREAM_SECRET 相同
+   ```
+3. 重新部署。之后只有新发到频道的大文件会被收录，旧文件需要重发。
+
+迁移 FSB 到其他机器的步骤见 fsb 仓库的 DEPLOY.zh.md「迁移到其他 VPS」一节，迁移后只需更新 `FSB_URL` 并重新部署。
+
+> [!NOTE]
+> 本仓库 Cloudflare Pages 的 Git 自动部署目前未生效，合并到 master 后需在面板或用 API 手动部署。
 
 ---
 
