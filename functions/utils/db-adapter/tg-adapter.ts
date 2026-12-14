@@ -1,3 +1,4 @@
+import { hmacSha256Hex } from "@utils/sign";
 import { BaseAdapter } from "./base-adapter";
 import { getTextFromCache, putTextToCache } from "@utils/cache";
 import { failResponse } from "@utils/response";
@@ -663,17 +664,4 @@ export class TGAdapter extends BaseAdapter {
       };
     }
   }
-}
-
-async function hmacSha256Hex(secret: string, data: string): Promise<string> {
-  const enc = new TextEncoder();
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sig = await crypto.subtle.sign("HMAC", cryptoKey, enc.encode(data));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }

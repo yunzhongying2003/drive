@@ -7,6 +7,7 @@ import { Minus, X, Video as VideoIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { DraggablePreviewBookmark } from "./DraggablePreviewBookmark";
+import { ExternalPlayerMenu } from "./ExternalPlayerMenu";
 
 export function GlobalVideoPlayer() {
   const { audio, video, text, minimize, maximize, close } = usePreviewStore();
@@ -51,11 +52,16 @@ export function GlobalVideoPlayer() {
       >
         <div className="relative w-full max-w-5xl aspect-video bg-black rounded-xl shadow-2xl overflow-hidden m-4 group">
           {/* Header Actions (Overlay) */}
-          <div className="absolute top-0 left-0 right-0 p-4 bg-linear-to-b from-black/80 to-transparent z-10 flex justify-between items-start opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
+          <div className="absolute top-0 left-0 right-0 p-4 bg-linear-to-b from-black/80 to-transparent z-10 flex justify-between items-start opacity-100 md:opacity-0 md:group-hover:opacity-100 md:group-focus-within:opacity-100 transition-opacity pointer-events-none">
             <h3 className="text-white font-medium truncate pr-8 pointer-events-auto max-w-[70%]">
               {activeFile.metadata?.fileName}
             </h3>
             <div className="flex gap-2 pointer-events-auto">
+              <ExternalPlayerMenu
+                fileKey={activeFile.name}
+                title={activeFile.metadata?.fileName || activeFile.name}
+                onLaunch={() => videoRef.current?.pause()}
+              />
               <Button
                 variant="ghost"
                 size="icon"
