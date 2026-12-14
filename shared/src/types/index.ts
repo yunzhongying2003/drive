@@ -50,6 +50,14 @@ export type FileMetadata = {
   chunkInfo?: ChunkInfo; // 分片信息（大文件分片上传时使用）
   thumbUrl?: string; // 缩略图URL
   desc?: string;     // 图片简短描述（上传后 AI 自动分析填充）
+  tgStream?: TgStreamInfo; // 频道内 >20MB 的完整文件，经 FSB 流式读取
+};
+
+// 频道大文件的流式读取信息（由 FSB 提供 MTProto 流式下载）
+export type TgStreamInfo = {
+  messageId: number; // 频道消息 ID
+  chatId: string;    // 频道 ID（应与 TG_CHAT_ID 一致）
+  mimeType?: string;
 };
 
 export enum FileTag {

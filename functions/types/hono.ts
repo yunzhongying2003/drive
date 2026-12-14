@@ -32,6 +32,11 @@ export type Env = {
   TG_BOT_TOKEN?: string;
   TG_WEBHOOK_SECRET?: string;
 
+  /** FSB（TG-FileStreamBot）公网地址，如 https://xxx.instabox.sh；用于频道内 >20MB 文件的流式读取 */
+  FSB_URL?: string;
+  /** 与 FSB 的 STREAM_SECRET 相同，用于签名流式链接 */
+  FSB_SECRET?: string;
+
   /** Workers AI binding，可选；不配置时 AI 富化功能自动跳过 */
   AI?: WorkersAI;
 };

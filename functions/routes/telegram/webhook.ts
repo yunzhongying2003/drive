@@ -63,8 +63,15 @@ telegramWebhookRoutes.post("/webhook", async (c) => {
   const chatId = message?.chat?.id;
   const shouldNotify = Boolean(chatId);
 
-  if (media.fileSize > MAX_CHUNK_SIZE) {
-    // 文件超过 20MB，无法通过 Telegram 频道导入
+  // 超过 20MB 的文件：仅当它位于存储频道且已配置 FSB 时，登记为流式文件
+  const isLarge = media.fileSize > MAX_CHUNK_SIZE;
+  const fromStorageChannel =
+    Boolean(chatId) && String(chatId) === String(c.env.TG_CHAT_ID || "");
+  const canStream =
+    isLarge && fromStorageChannel && Boolean(c.env.FSB_URL && c.env.FSB_SECRET);
+
+  if (isLarge && !canStream) {
+    // 无法流式读取（未配置 FSB，或文件不在存储频道中），保持原行为：忽略
     // 避免干扰，这里不做消息提醒
     return ok(c, {
       ignored: "file-too-large",
@@ -112,6 +119,15 @@ telegramWebhookRoutes.post("/webhook", async (c) => {
     thumbUrl: media.previewFileId
       ? `/file/${media.previewFileId}/thumb`
       : undefined,
+    ...(canStream
+      ? {
+          tgStream: {
+            messageId: Number(message.message_id),
+            chatId: String(chatId),
+            mimeType: media.mimeType,
+          },
+        }
+      : {}),
   };
 
   await c.env.oh_file_url.put(key, "", { metadata });
