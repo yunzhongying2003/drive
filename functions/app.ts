@@ -10,6 +10,7 @@ import { proxyRoutes } from "./routes/proxy";
 import { shareRoutes } from "./routes/share";
 import { telegramWebhookRoutes } from "./routes/telegram/webhook";
 import { playRoutes } from "./routes/play";
+import { davRoutes } from "./routes/dav";
 import { Hono } from "hono";
 import type { Env } from "./types/hono";
 
@@ -33,6 +34,7 @@ app.route("/proxy", proxyRoutes);
 app.route("/share", shareRoutes);
 app.route("/telegram", telegramWebhookRoutes);
 app.route("/play", playRoutes);
+app.route("/dav", davRoutes);
 
 // Export AppType for RPC
 export type AppType = typeof app;

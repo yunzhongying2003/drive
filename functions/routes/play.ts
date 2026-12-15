@@ -16,8 +16,8 @@ import { hmacSha256Hex, safeEqual } from "@utils/sign";
  */
 export const playRoutes = new Hono<{ Bindings: Env }>();
 
-const LINK_TTL_SEC = 12 * 3600;
-const FSB_TTL_SEC = 6 * 3600;
+export const LINK_TTL_SEC = 12 * 3600;
+export const FSB_TTL_SEC = 6 * 3600;
 
 /**
  * 登录校验。不用 authMiddleware：它按后缀（.png/.json 等）放行公共路径，
@@ -38,11 +38,11 @@ async function isLoggedIn(env: Env, req: Request): Promise<boolean> {
   }
 }
 
-function playSecret(env: Env): string {
+export function playSecret(env: Env): string {
   return env.JWT_SECRET || env.PASSWORD || "";
 }
 
-async function signPlay(env: Env, key: string, exp: number): Promise<string> {
+export async function signPlay(env: Env, key: string, exp: number): Promise<string> {
   return hmacSha256Hex(playSecret(env), `play:${key}:${exp}`);
 }
 

@@ -465,3 +465,12 @@ OtterHub/
 
 欢迎提交 **Issue** 反馈问题或建议新功能，也欢迎 **Pull Request** 一起完善项目！
 觉得有用的话，点个 ⭐️ 支持一下吧！
+
+## 只读 WebDAV（挂载到 OpenList）
+
+- 地址：`https://<你的域名>/dav/`，HTTP Basic 认证：用户名任意，密码为 `API_TOKEN`（未配置时用 `PASSWORD`）。
+- 目录：`图片/ 音频/ 视频/ 文档/`；回收站和未传完的分片文件不显示，同目录重名文件会在名字后加 key 片段区分。
+- 只读：PUT/DELETE/MOVE 等写操作一律 405，不产生 KV 写入。
+- 读取一律 302：FSB 大文件跳 FSB 签名地址（6 小时有效），其余跳 `/play` 签名链接（12 小时有效）。
+- 目录列表缓存 5 分钟（Cache API，按机房），新文件最多晚 5 分钟出现在 WebDAV 里。
+- OpenList：添加存储选 WebDav，地址填上面的 `/dav/`，厂商选 other；关闭「Web 代理」时 OpenList 会把 302 后的直链交给浏览器/播放器，流量不经 OpenList 所在机器。
