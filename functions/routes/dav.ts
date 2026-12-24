@@ -4,6 +4,7 @@ import type { FileMetadata } from "@shared/types";
 import { hmacSha256Hex, safeEqual } from "@utils/sign";
 import { failResponse } from "@utils/response";
 import { FSB_TTL_SEC, LINK_TTL_SEC, playSecret, signPlay } from "./play";
+import { getSub, requestSubtitle, SUB_PREFIX, subFileName, srtResponse, type SubMeta } from "./subs";
 
 /**
  * 只读 WebDAV，供 OpenList（WebDav 驱动）等客户端挂载。
@@ -121,6 +122,22 @@ async function listFolder(env: Env, type: string, ctx?: { waitUntil(p: Promise<a
     mtime: meta.uploadedAt || 0,
     mime: meta.tgStream?.mimeType,
   }));
+
+  if (type === "video") {
+    // 同名 .srt：AI 字幕存在 KV `sub:<视频 key>`，列在对应视频旁边，播放器按同名自动加载
+    const subs = new Map<string, SubMeta>();
+    let sc: string | undefined;
+    do {
+      const res = await env.oh_file_url.list({ prefix: SUB_PREFIX, limit: 1000, cursor: sc });
+      for (const k of res.keys as { name: string; metadata?: SubMeta }[]) subs.set(k.name.slice(SUB_PREFIX.length), k.metadata || ({} as SubMeta));
+      sc = res.list_complete ? undefined : res.cursor;
+    } while (sc);
+    for (const e of [...entries]) {
+      const m = subs.get(e.key);
+      if (!m) continue;
+      entries.push({ name: uniqueName(subFileName(e.name), SUB_PREFIX + e.key, used), key: SUB_PREFIX + e.key, size: m.size || 0, mtime: m.createdAt || e.mtime, mime: "application/x-subrip" });
+    }
+  }
 
   const put = cache.put(
     cacheKey,
@@ -248,8 +265,18 @@ davRoutes.all("*", async (c) => {
     if (!type || parts.length !== 2) return failResponse("Not found", 404);
     const entry = (await listFolder(c.env, type, ctx)).find((e) => e.name === parts[1]);
     if (!entry) return failResponse("Not found", 404);
+    if (entry.key.startsWith(SUB_PREFIX)) {
+      const sub = await getSub(c.env, entry.key.slice(SUB_PREFIX.length));
+      if (!sub) return failResponse("Not found", 404);
+      return srtResponse(sub.value, method);
+    }
     const item = await c.env.oh_file_url.getWithMetadata<FileMetadata>(entry.key);
     if (!item?.metadata) return failResponse("Not found", 404);
+    // 开播即生成：视频还没有字幕时，后台请 InstaBox 排队（HEAD 不触发）
+    if (method === "GET" && type === "video" && item.metadata.tgStream) {
+      const job = requestSubtitle(c.env, entry.key, item.metadata).catch(() => null);
+      if (ctx) ctx.waitUntil(job);
+    }
     return fileRedirect(c.env, url.origin, entry, item.metadata);
   }
 

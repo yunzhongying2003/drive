@@ -7,8 +7,10 @@ export type Platform = "android" | "ios" | "windows" | "mac" | "other";
 export type PlayerOption = {
   id: string;
   label: string;
-  /** 返回要跳转的地址；返回 null 表示由调用方特殊处理（复制 / 下载播放列表） */
-  build: (url: string, title: string) => string | null;
+  /** 仅在有字幕时显示 */
+  subOnly?: boolean;
+  /** 返回要跳转的地址；返回 null 表示由调用方特殊处理（复制 / 下载播放列表）。sub 为外挂字幕链接 */
+  build: (url: string, title: string, sub?: string) => string | null;
 };
 
 export function detectPlatform(): Platform {
@@ -25,7 +27,7 @@ export function detectPlatform(): Platform {
 }
 
 /** Android intent：指定包名则直接用该 App 打开，不指定则弹系统选择器 */
-function androidIntent(url: string, title: string, pkg?: string): string {
+function androidIntent(url: string, title: string, pkg?: string, sub?: string): string {
   const u = new URL(url);
   const scheme = u.protocol.replace(":", "");
   const rest = url.slice(u.protocol.length + 2); // 去掉 "https://"
@@ -36,6 +38,8 @@ function androidIntent(url: string, title: string, pkg?: string): string {
     `S.title=${encodeURIComponent(title)}`,
   ];
   if (pkg) parts.push(`package=${pkg}`);
+  // VLC for Android 读取 subtitles_location；其他播放器忽略该参数
+  if (sub) parts.push(`S.subtitles_location=${encodeURIComponent(sub)}`);
   return `intent://${rest}#Intent;${parts.join(";")};end`;
 }
 
@@ -47,21 +51,23 @@ export function playerOptions(platform: Platform): PlayerOption[] {
   switch (platform) {
     case "android":
       return [
-        { id: "android-chooser", label: "选择播放器…", build: (u, t) => androidIntent(u, t) },
-        { id: "vlc", label: "VLC", build: (u, t) => androidIntent(u, t, "org.videolan.vlc") },
+        { id: "android-chooser", label: "选择播放器…", build: (u, t, s) => androidIntent(u, t, undefined, s) },
+        { id: "vlc", label: "VLC", build: (u, t, s) => androidIntent(u, t, "org.videolan.vlc", s) },
         { id: "mx", label: "MX Player", build: (u, t) => androidIntent(u, t, "com.mxtech.videoplayer.ad") },
         { id: COPY, label: "复制链接", build: () => null },
       ];
     case "ios":
       return [
-        { id: "vlc", label: "VLC", build: (u) => `vlc-x-callback://x-callback-url/stream?url=${enc(u)}` },
-        { id: "infuse", label: "Infuse", build: (u) => `infuse://x-callback-url/play?url=${enc(u)}` },
+        { id: "vlc", label: "VLC", build: (u, _t, s) => `vlc-x-callback://x-callback-url/stream?url=${enc(u)}${s ? `&sub=${enc(s)}` : ""}` },
+        { id: "infuse", label: "Infuse", build: (u, _t, s) => `infuse://x-callback-url/play?url=${enc(u)}${s ? `&sub=${enc(s)}` : ""}` },
         { id: "nplayer", label: "nPlayer", build: (u) => `nplayer-${u}` },
         { id: COPY, label: "复制链接", build: () => null },
       ];
     case "windows":
       return [
         { id: "potplayer", label: "PotPlayer", build: (u) => `potplayer://${u}` },
+        // PotPlayer 命令行支持 /sub="字幕地址"；经 potplayer:// 协议传参未逐版本验证，单列一项
+        { id: "potplayer-sub", label: "PotPlayer（带字幕）", subOnly: true, build: (u, _t, s) => `potplayer://${u} /sub=${s}` },
         { id: M3U, label: "用默认播放器打开（VLC 等）", build: () => null },
         { id: COPY, label: "复制链接", build: () => null },
       ];
