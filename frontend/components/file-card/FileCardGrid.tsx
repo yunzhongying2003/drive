@@ -71,6 +71,8 @@ export function FileCardGrid({ file, actions }: FileCardGridProps) {
         {/* Actions Menu */}
         <div className="absolute top-3 right-3 z-10">
           <FileActions
+            fileKey={file.name}
+            canSubtitle={file.name.startsWith("video:") && !!file.metadata?.tgStream}
             onDownload={handleDownload}
             onDelete={handleDelete}
             onView={handleView}

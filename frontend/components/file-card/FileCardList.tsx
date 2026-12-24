@@ -113,6 +113,8 @@ export function FileCardList({ file, actions }: FileCardListProps) {
 
         {/* Actions */}
         <FileActions
+          fileKey={file.name}
+          canSubtitle={file.name.startsWith("video:") && !!file.metadata?.tgStream}
           onDownload={handleDownload}
           onDelete={handleDelete}
           onView={handleView}
