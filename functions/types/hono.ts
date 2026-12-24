@@ -38,6 +38,8 @@ export type Env = {
   FSB_SECRET?: string;
   /** InstaBox 字幕服务地址（可选）；不配置时由 InstaBox 的 FSB_URL 推出（8080- → 8091-） */
   SUBS_URL?: string;
+  /** Colab 批量生成字幕用的口令（Bearer），可选 */
+  SUBS_BATCH_TOKEN?: string;
 
   /** Workers AI binding，可选；不配置时 AI 富化功能自动跳过 */
   AI?: WorkersAI;

@@ -78,6 +78,13 @@ async function serviceHeaders(env: Env): Promise<Record<string, string>> {
 }
 
 async function verifyService(env: Env, req: Request): Promise<boolean> {
+  // Colab 批量脚本：Bearer SUBS_BATCH_TOKEN（独立口令，不暴露 FSB_SECRET）
+  const bearer = (req.headers.get("Authorization") || "").replace(
+    /^Bearer\s+/i,
+    ""
+  );
+  if (env.SUBS_BATCH_TOKEN && bearer && safeEqual(bearer, env.SUBS_BATCH_TOKEN))
+    return true;
   if (!env.FSB_SECRET) return false;
   const ts = Number(req.headers.get("X-Subs-Ts"));
   const sig = req.headers.get("X-Subs-Sig") || "";
@@ -336,4 +343,35 @@ subsRoutes.put("/internal/save/:key", async (c) => {
     /* ignore */
   }
   return ok(c, { saved: true });
+});
+
+/** 待生成列表：经 FSB 存放、还没有字幕的视频（2 次 KV list）。供 Colab 批量脚本使用 */
+subsRoutes.get("/internal/pending", async (c) => {
+  if (!(await verifyService(c.env, c.req.raw)))
+    return failResponse("Forbidden", 403);
+  const listAll = async (prefix: string) => {
+    const out: { name: string; metadata?: any }[] = [];
+    let cursor: string | undefined;
+    do {
+      const r = await c.env.oh_file_url.list({ prefix, limit: 1000, cursor });
+      out.push(...r.keys);
+      cursor = r.list_complete ? undefined : r.cursor;
+    } while (cursor);
+    return out;
+  };
+  const [videos, subs] = await Promise.all([
+    listAll("video:"),
+    listAll(SUB_PREFIX),
+  ]);
+  const has = new Set(subs.map((k) => k.name.slice(SUB_PREFIX.length)));
+  const items = videos
+    .filter((k) => k.metadata?.tgStream && !has.has(k.name))
+    .map((k) => ({
+      key: k.name,
+      name: k.metadata.fileName,
+      size: k.metadata.fileSize || 0,
+      chatId: String(k.metadata.tgStream.chatId || c.env.TG_CHAT_ID || ""),
+      messageId: k.metadata.tgStream.messageId,
+    }));
+  return c.json({ total: videos.length, done: has.size, items });
 });
