@@ -309,6 +309,30 @@ subsRoutes.post("/internal/translate", async (c) => {
   }
 });
 
+/** 在视频元数据上记下「有字幕」，文件卡片据此显示标记（多 1 次 KV 写，已标且相同则跳过） */
+async function markVideo(
+  env: Env,
+  key: string,
+  value: string | null,
+  md: FileMetadata,
+  sub: SubMeta
+) {
+  const flag = { count: sub.count, lang: sub.lang };
+  if (
+    md.subtitle &&
+    md.subtitle.count === flag.count &&
+    md.subtitle.lang === flag.lang
+  )
+    return;
+  try {
+    await env.oh_file_url.put(key, value ?? "", {
+      metadata: { ...md, subtitle: flag },
+    });
+  } catch (e) {
+    console.warn("mark subtitle failed", key, e); // 元数据超 1024 字节等：只影响卡片标记，不影响字幕本身
+  }
+}
+
 subsRoutes.put("/internal/save/:key", async (c) => {
   if (!(await verifyService(c.env, c.req.raw)))
     return failResponse("Forbidden", 403);
@@ -333,6 +357,7 @@ subsRoutes.put("/internal/save/:key", async (c) => {
     size: new TextEncoder().encode(clean).length + 3,
   };
   await c.env.oh_file_url.put(SUB_PREFIX + key, clean, { metadata: meta });
+  await markVideo(c.env, key, item.value, item.metadata, meta);
   // 让 WebDAV 视频目录缓存失效，新字幕立即可见
   try {
     const cache = await caches.open("otterhub-dav");
@@ -374,4 +399,44 @@ subsRoutes.get("/internal/pending", async (c) => {
       messageId: k.metadata.tgStream.messageId,
     }));
   return c.json({ total: videos.length, done: has.size, items });
+});
+
+/** 一次性补标：给已有字幕但元数据未标记的视频补上 subtitle（每部 1 次写）。?dry=1 只统计 */
+subsRoutes.post("/internal/sync-flags", async (c) => {
+  if (!(await verifyService(c.env, c.req.raw)))
+    return failResponse("Forbidden", 403);
+  const dry = c.req.query("dry") === "1";
+  let cursor: string | undefined;
+  const subs: { name: string; metadata?: any }[] = [];
+  do {
+    const r = await c.env.oh_file_url.list({
+      prefix: SUB_PREFIX,
+      limit: 1000,
+      cursor,
+    });
+    subs.push(...r.keys);
+    cursor = r.list_complete ? undefined : r.cursor;
+  } while (cursor);
+  let marked = 0,
+    already = 0,
+    missing = 0;
+  for (const s of subs) {
+    const key = s.name.slice(SUB_PREFIX.length);
+    const item = await c.env.oh_file_url.getWithMetadata<FileMetadata>(key);
+    if (!item?.metadata) {
+      missing++;
+      continue;
+    }
+    const m = s.metadata as SubMeta;
+    if (
+      item.metadata.subtitle?.count === m.count &&
+      item.metadata.subtitle?.lang === m.lang
+    ) {
+      already++;
+      continue;
+    }
+    if (!dry) await markVideo(c.env, key, item.value, item.metadata, m);
+    marked++;
+  }
+  return c.json({ subs: subs.length, marked, already, missing, dry });
 });
