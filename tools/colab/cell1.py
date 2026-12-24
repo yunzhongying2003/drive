@@ -1,5 +1,5 @@
 #@title 1. 安装依赖并自检 GPU（在子进程里试跑一次识别，避免把笔记本进程弄崩）
-!pip -q install faster-whisper==1.1.1 pyrofork tgcrypto requests "nvidia-cublas-cu12" "nvidia-cudnn-cu12==9.*"
+!pip -q install faster-whisper==1.1.1 pyrofork tgcrypto requests opencc-python-reimplemented "nvidia-cublas-cu12" "nvidia-cudnn-cu12==9.*"
 !nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
 import subprocess, sys, os
 # 预载 pip 装的 CUDA 12 库（Colab 自带的 CUDA 版本可能和 ctranslate2 不一致）

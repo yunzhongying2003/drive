@@ -48,6 +48,7 @@ model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
 pipe = BatchedInferencePipeline(model=model)
 print("模型就绪", flush=True)
 WORK = "/content/work"; os.makedirs(WORK, exist_ok=True)
+import opencc; T2S = opencc.OpenCC("t2s")
 
 # ---- Telegram 下载：单独的进程（tgdl.py），领先识别最多 2 部 ----
 import json as _json
@@ -143,16 +144,40 @@ def load_wav(wav):
     with wave.open(wav, "rb") as w:
         return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
 
+PUNCT = set("。！？!?…，,、；;")
+def split_cues(words, max_chars=18, max_dur=5.0, gap=0.6):
+    # 按词时间戳切成短字幕：遇到停顿、标点、过长或过久就断开
+    cues, cur = [], []
+    def flush():
+        if cur:
+            t = "".join(w.word for w in cur).strip()
+            if t: cues.append({"start": cur[0].start, "end": cur[-1].end, "src": t})
+        cur.clear()
+    for w in words:
+        if cur and (w.start - cur[-1].end > gap or w.end - cur[0].start > max_dur
+                    or len("".join(x.word for x in cur).strip()) >= max_chars):
+            flush()
+        cur.append(w)
+        if w.word.strip()[-1:] in PUNCT: flush()
+    flush()
+    merged = []  # 一两个字的碎片并回前一条
+    for c in cues:
+        if merged and len(c["src"]) <= 2 and c["start"] - merged[-1]["end"] < gap:
+            merged[-1]["src"] += c["src"]; merged[-1]["end"] = c["end"]
+        else:
+            merged.append(c)
+    return merged
+
 def transcribe(wav):
-    segs, info = pipe.transcribe(load_wav(wav), batch_size=16, vad_filter=True,
+    segs, info = pipe.transcribe(load_wav(wav), batch_size=16, vad_filter=True, word_timestamps=True,
                                  vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500},
                                  condition_on_previous_text=False)
     out = []
     for s in segs:
-        t = s.text.strip()
-        if not t or BAD.search(t) or s.no_speech_prob > 0.8: continue
-        if len(out) >= 2 and t == out[-1]["src"] == out[-2]["src"]: continue
-        out.append({"start": s.start, "end": s.end, "src": t})
+        if not s.text.strip() or BAD.search(s.text) or s.no_speech_prob > 0.8: continue
+        for c in (split_cues(s.words) if s.words else [{"start": s.start, "end": s.end, "src": s.text.strip()}]):
+            if len(out) >= 2 and c["src"] == out[-1]["src"] == out[-2]["src"]: continue
+            out.append(c)
     return out, info.language
 
 # ---- 翻译：Gemini 免费 API，失败回退网盘 Workers AI ----
@@ -241,6 +266,7 @@ while (job := q.get()) is not None:
         segs, lang = transcribe(wav)
         if not segs: raise RuntimeError("没有识别到对白")
         zh, fb = (translate(segs, lang) if lang != TARGET else ([s["src"] for s in segs], 0))
+        zh = [T2S.convert(t) for t in zh]  # 统一成简体
         srt = "".join(f"{n}\\n{ts(s['start'])} --> {ts(s['end'])}\\n{t}\\n\\n" for n, (s, t) in enumerate(zip(segs, zh), 1))
         r = requests.put(f"{DRIVE}/subs/internal/save/" + requests.utils.quote(it["key"], safe=""), headers=H,
                          json={"srt": srt, "count": len(segs), "lang": lang, "tgt": TARGET}, timeout=60)
