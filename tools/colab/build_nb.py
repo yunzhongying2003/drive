@@ -213,9 +213,12 @@ def gemini(lines, src):
               + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
     for mdl in MODELS:
         for i in range(4):
-            r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=120,
-                              json={"contents": [{"parts": [{"text": prompt}]}], "safetySettings": SAFE})
-            if r.status_code == 429: time.sleep(20 * (i + 1)); continue
+            try:
+                r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=90,
+                                  json={"contents": [{"parts": [{"text": prompt}]}], "safetySettings": SAFE})
+            except requests.RequestException as e:  # 超时、断网：稍等重试，不让整部失败
+                print("  Gemini 请求失败，重试：", type(e).__name__, flush=True); time.sleep(10 * (i + 1)); continue
+            if r.status_code == 429 or r.status_code >= 500: time.sleep(20 * (i + 1)); continue
             if r.status_code != 200: break
             try:
                 out = parse(r.json()["candidates"][0]["content"]["parts"][0]["text"], len(lines))
@@ -225,8 +228,11 @@ def gemini(lines, src):
     return None
 
 def worker_ai(lines, src):
-    r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
-    return r.json()["lines"] if r.ok else None
+    try:
+        r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
+        return r.json()["lines"] if r.ok else None
+    except Exception:
+        return None
 
 def translate(segs, src):
     out, fb = [], 0
