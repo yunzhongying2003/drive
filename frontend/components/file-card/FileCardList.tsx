@@ -1,6 +1,7 @@
 import { Loader2, RotateCw, Music, Video, FileText, ImageIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FileTagBadge } from "@/components/FileTagBadge";
+import { SubtitleBadge } from "./SubtitleBadge";
 import { FileDetailDialog } from "@/components/file-card/FileDetailDialog";
 import { FileActions } from "./FileActions";
 import { FileItem, FileType } from "@shared/types";
@@ -80,6 +81,7 @@ export function FileCardList({ file, actions }: FileCardListProps) {
                   {tags.map((tag) => (
                     <FileTagBadge key={tag} tag={tag} />
                   ))}
+                <SubtitleBadge file={file} />
                 </div>
               </>
             )}

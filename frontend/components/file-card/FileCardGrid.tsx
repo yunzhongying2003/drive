@@ -1,6 +1,7 @@
 import { Check, Loader2, RotateCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { FileTagBadge } from "@/components/FileTagBadge";
+import { SubtitleBadge } from "./SubtitleBadge";
 import { FileDetailDialog } from "@/components/file-card/FileDetailDialog";
 import { FileActions } from "./FileActions";
 import { FileContent, ICON_DISPLAY_SIZE } from "./FileContent";
@@ -113,6 +114,7 @@ export function FileCardGrid({ file, actions }: FileCardGridProps) {
               {tags.map((tag) => (
                 <FileTagBadge key={tag} tag={tag} forceDark />
               ))}
+                <SubtitleBadge file={file} forceDark />
             </div>
           </div>
           <div className="flex items-center justify-between">

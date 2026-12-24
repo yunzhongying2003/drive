@@ -51,6 +51,7 @@ export type FileMetadata = {
   thumbUrl?: string; // 缩略图URL
   desc?: string;     // 图片简短描述（上传后 AI 自动分析填充）
   tgStream?: TgStreamInfo; // 频道内 >20MB 的完整文件，经 FSB 流式读取
+  subtitle?: { count: number; lang?: string }; // 已有 AI 字幕（sub:<key>），供文件卡片显示
 };
 
 // 频道大文件的流式读取信息（由 FSB 提供 MTProto 流式下载）
