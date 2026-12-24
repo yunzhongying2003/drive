@@ -72,10 +72,15 @@ WORK = "/content/work"; os.makedirs(WORK, exist_ok=True)
 # ---- Telegram 下载：pyrogram 跑在独立线程的事件循环里 ----
 tgloop = asyncio.new_event_loop()
 threading.Thread(target=tgloop.run_forever, daemon=True).start()
-tg = Client("otter", api_id=int(S["TG_API_ID"]), api_hash=S["TG_API_HASH"], bot_token=S["OTTER_BOT_TOKEN"],
-            in_memory=True, no_updates=True)
-asyncio.run_coroutine_threadsafe(tg.start(), tgloop).result(timeout=120)
-print("Telegram 已连接：", asyncio.run_coroutine_threadsafe(tg.get_me(), tgloop).result(timeout=60).username, flush=True)
+async def make_client():
+    # 必须在 tgloop 里创建：pyrogram 在构造时记住当前事件循环，放在笔记本主循环里会卡死
+    c = Client("otter", api_id=int(S["TG_API_ID"]), api_hash=S["TG_API_HASH"], bot_token=S["OTTER_BOT_TOKEN"],
+               in_memory=True, no_updates=True)
+    await c.start()
+    return c, (await c.get_me()).username
+# 注意：pyrogram 的方法只能在 tgloop 的协程里调用（直接在主线程调用会被它的同步包装塞进主循环）
+tg, me = asyncio.run_coroutine_threadsafe(make_client(), tgloop).result(timeout=180)
+print("Telegram 已连接：@" + me, flush=True)
 
 def download(it):
     path = f"{WORK}/{it['messageId']}.bin"
