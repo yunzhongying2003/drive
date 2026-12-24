@@ -109,6 +109,9 @@ def run(job):
                                        capture_output=True, text=True).stdout.strip() or CHUNK)
             b64 = base64.b64encode(open(f, "rb").read())
             r = drive("POST", "/subs/internal/asr" + (f"?lang={lang}" if lang else ""), b64, "text/plain")
+            # 记账：按 UTC 日（Workers AI 额度按 UTC 00:00 重置）累计送给 Whisper 的音频分钟数
+            with open(os.path.join(os.path.dirname(WORK), "usage.log"), "a") as u:
+                u.write(f"{time.strftime('%Y-%m-%d', time.gmtime())} {dur/60:.2f}\n")
             lang = lang or r.get("language")
             for s in r.get("segments", []):
                 t = s["text"].strip()
