@@ -20,26 +20,7 @@ md("""# OtterHub 历史视频批量字幕（Colab 免费 GPU）
 | `GEMINI_API_KEY` | aistudio.google.com 申请的免费 key |
 
 然后「全部运行」。中途断开没关系，重新运行会自动跳过已完成的视频。按 Colab 规定，运行期间请保持页面打开。"""),
-code("""#@title 1. 安装依赖并自检 GPU（在子进程里试载模型，避免把笔记本进程弄崩）
-!pip -q install faster-whisper==1.1.1 pyrofork tgcrypto requests
-!nvidia-smi --query-gpu=name,memory.total --format=csv
-import subprocess, sys
-TEST = "from faster_whisper import WhisperModel; WhisperModel('tiny', device='cuda', compute_type='float16'); print('GPU_OK')"
-def gpu_ok():
-    r = subprocess.run([sys.executable, "-c", TEST], capture_output=True, text=True)
-    print((r.stdout + r.stderr)[-400:]); return "GPU_OK" in r.stdout
-if not gpu_ok():
-    print("GPU 库不兼容，改装 ctranslate2 4.4.0（cuDNN 8）后重试…")
-    !pip -q install ctranslate2==4.4.0 nvidia-cudnn-cu12==8.9.7.29
-    import os, glob
-    libs = glob.glob("/usr/local/lib/python3*/dist-packages/nvidia/cudnn/lib")
-    if libs:
-        os.environ["LD_LIBRARY_PATH"] = libs[0] + ":" + os.environ.get("LD_LIBRARY_PATH", "")
-        import ctypes  # 当前笔记本进程也预载 cuDNN 8，否则第 3 格加载模型时仍会崩
-        for so in sorted(glob.glob(libs[0] + "/libcudnn*.so.8")):
-            ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
-    assert gpu_ok(), "GPU 仍不可用：请把上面的输出发给 Hark"
-print("✅ GPU 可用")"""),
+code(open(__file__.rsplit("/",1)[0] + "/cell1.py" if "/" in __file__ else "cell1.py").read().rstrip("\n")),
 code("""#@title 2. 设置
 DRIVE = "https://drive.golook.eu.org"  #@param {type:"string"}
 TARGET = "zh"  #@param ["zh"]
