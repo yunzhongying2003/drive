@@ -263,7 +263,7 @@ subsRoutes.post("/internal/asr", async (c) => {
       segments,
     });
   } catch (e: any) {
-    return c.json({ error: String(e?.message || e) }, 502);
+    return c.json({ error: String(e?.message || e) }, 424); // 不用 502：Cloudflare 会把 502 正文替换掉
   }
 });
 
@@ -298,7 +298,7 @@ subsRoutes.post("/internal/translate", async (c) => {
     }
     return c.json({ lines: lines.map((t, i) => got.get(i + 1) || t) });
   } catch (e: any) {
-    return c.json({ error: String(e?.message || e) }, 502);
+    return c.json({ error: String(e?.message || e) }, 424); // 不用 502：Cloudflare 会把 502 正文替换掉
   }
 });
 
