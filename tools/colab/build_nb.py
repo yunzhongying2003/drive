@@ -150,14 +150,20 @@ def wait_download(it):
 
 def to_wav(src):
     dst = src + ".wav"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", dst], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", dst], check=True)
     os.remove(src)
     return dst
 
 # ---- 识别 ----
 BAD = re.compile(r"ご視聴ありがとうございました|チャンネル登録|字幕|Thank you for watching|请不吝点赞|订阅")
+def load_wav(wav):
+    # 自己读 16k 单声道 wav，避开 faster-whisper 调用新版 PyAV 时的 metadata_errors 报错
+    import wave, numpy as np
+    with wave.open(wav, "rb") as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
 def transcribe(wav):
-    segs, info = pipe.transcribe(wav, batch_size=16, vad_filter=True,
+    segs, info = pipe.transcribe(load_wav(wav), batch_size=16, vad_filter=True,
                                  vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500},
                                  condition_on_previous_text=False)
     out = []
