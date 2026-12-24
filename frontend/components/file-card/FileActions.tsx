@@ -8,7 +8,10 @@ import {
   Info,
   Link,
   Share2,
+  Captions,
 } from "lucide-react";
+import { toast } from "sonner";
+import { generateSub } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -27,6 +30,19 @@ interface FileActionsProps {
   onShowDetail: () => void;
   onShare: () => void;
   isLiked: boolean;
+  /** 文件 key；视频且经 FSB 存放时显示「生成字幕」 */
+  fileKey?: string;
+  canSubtitle?: boolean;
+}
+
+async function handleGenerateSub(key: string) {
+  try {
+    const r = await generateSub(key);
+    if (r.queued) toast.success("已开始生成字幕，几分钟后打开视频即可外挂");
+    else toast.message(r.reason || "未排队");
+  } catch (e: any) {
+    toast.error(`生成字幕失败：${e?.message || e}`);
+  }
 }
 
 export function FileActions({
@@ -39,6 +55,8 @@ export function FileActions({
   onShowDetail,
   onShare,
   isLiked,
+  fileKey,
+  canSubtitle,
 }: FileActionsProps) {
   const IconColor = "text-foreground/80";
   return (
@@ -115,6 +133,20 @@ export function FileActions({
             <Link className={`h-4 w-4 mr-2 ${IconColor}`} />
             复制链接
           </DropdownMenuItem>
+
+          {/* 生成字幕（仅 FSB 视频） */}
+          {fileKey && canSubtitle && (
+            <DropdownMenuItem
+              onClick={(e) => {
+                e.stopPropagation();
+                handleGenerateSub(fileKey);
+              }}
+              className="text-foreground hover:bg-secondary/50"
+            >
+              <Captions className={`h-4 w-4 mr-2 ${IconColor}`} />
+              生成字幕
+            </DropdownMenuItem>
+          )}
 
           {/* 编辑 */}
           <DropdownMenuItem
