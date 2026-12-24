@@ -168,10 +168,17 @@ def split_cues(words, max_chars=18, max_dur=5.0, gap=0.6):
             merged.append(c)
     return merged
 
+ALLOWED = ["ja", "zh", "en", "ko"]  # 只在这几种语言里选，避免误判成爪哇语之类
 def transcribe(wav):
-    segs, info = pipe.transcribe(load_wav(wav), batch_size=16, vad_filter=True, word_timestamps=True,
-                                 vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500},
-                                 condition_on_previous_text=False)
+    audio = load_wav(wav)
+    kw = dict(batch_size=16, vad_filter=True, word_timestamps=True, condition_on_previous_text=False,
+              vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500})
+    segs, info = pipe.transcribe(audio, **kw)
+    if info.language not in ALLOWED:
+        probs = dict(info.all_language_probs or [])
+        lang = max(ALLOWED, key=lambda l: probs.get(l, 0))
+        print(f"  语言识别为 {info.language}，改按 {lang} 重新识别", flush=True)
+        segs, info = pipe.transcribe(audio, language=lang, **kw)
     out = []
     for s in segs:
         if not s.text.strip() or BAD.search(s.text) or s.no_speech_prob > 0.8: continue
@@ -196,11 +203,13 @@ def parse(txt, n):
     got = {}
     for ln in txt.splitlines():
         m = re.match(r"^\\s*(\\d+)[.．、]\\s*(.*)$", ln)
-        if m: got[int(m.group(1))] = m.group(2).strip()
+        if m:
+            t = re.split(r"\\s*(?:->|→|=>)\\s*", m.group(2).strip())[-1]  # 模型偶尔输出“原文 -> 译文”
+            got[int(m.group(1))] = t.strip(" *")
     return [got.get(i + 1) for i in range(n)]
 
 def gemini(lines, src):
-    prompt = (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”。\\n\\n"
+    prompt = (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”，不要重复原文，不要加任何说明。\\n\\n"
               + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
     for mdl in MODELS:
         for i in range(4):
