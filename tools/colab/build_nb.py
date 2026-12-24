@@ -192,9 +192,12 @@ GEM = "https://generativelanguage.googleapis.com/v1beta"
 def pick_models():
     r = requests.get(f"{GEM}/models", params={"key": S["GEMINI_API_KEY"], "pageSize": 200}, timeout=30).json()
     names = [m["name"].split("/")[-1] for m in r.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", [])]
-    prefer = [n for n in names if n.startswith("gemma-4")] + [n for n in names if "flash-lite" in n]
-    return prefer or names[:1]
+    # Flash-Lite 最快（每天约 500 次），用完或超时再换 Gemma（每天约 14,400 次，但常常慢）
+    lite = [n for n in names if "flash-lite" in n and "preview" not in n][:1]
+    gemma = sorted([n for n in names if n.startswith("gemma-4")], key=lambda n: "a4b" not in n)
+    return (lite + gemma) or names[:1]
 MODELS = pick_models(); print("翻译模型：", MODELS[:3])
+DEAD = set()  # 今天额度已用完的模型
 SAFE = [{"category": c, "threshold": "BLOCK_NONE"} for c in
         ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]]
 LANG = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文"}
@@ -211,14 +214,17 @@ def parse(txt, n):
 def gemini(lines, src):
     prompt = (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”，不要重复原文，不要加任何说明。\\n\\n"
               + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
-    for mdl in MODELS:
-        for i in range(4):
+    for mdl in [m for m in MODELS if m not in DEAD]:
+        for i in range(2):
             try:
-                r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=90,
+                r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=60,
                                   json={"contents": [{"parts": [{"text": prompt}]}], "safetySettings": SAFE})
-            except requests.RequestException as e:  # 超时、断网：稍等重试，不让整部失败
-                print("  Gemini 请求失败，重试：", type(e).__name__, flush=True); time.sleep(10 * (i + 1)); continue
-            if r.status_code == 429 or r.status_code >= 500: time.sleep(20 * (i + 1)); continue
+            except requests.RequestException:
+                break  # 超时就换下一个模型，不在慢模型上干等
+            if r.status_code == 429:
+                if "PerDay" in r.text or "per day" in r.text.lower():
+                    DEAD.add(mdl); print(f"  {mdl} 今日额度用完，换模型", flush=True); break
+                time.sleep(15 * (i + 1)); continue
             if r.status_code != 200: break
             try:
                 out = parse(r.json()["candidates"][0]["content"]["parts"][0]["text"], len(lines))
@@ -234,15 +240,18 @@ def worker_ai(lines, src):
     except Exception:
         return None
 
+from concurrent.futures import ThreadPoolExecutor
 def translate(segs, src):
-    out, fb = [], 0
-    for i in range(0, len(segs), 40):
-        lines = [s["src"] for s in segs[i:i + 40]]
+    batches = [[s["src"] for s in segs[i:i + 40]] for i in range(0, len(segs), 40)]
+    def one(lines):
         t = gemini(lines, src)
-        if t is None: t = worker_ai(lines, src); fb += 1
+        fb = t is None
+        if fb: t = worker_ai(lines, src)
         t = t or lines
-        out += [x or y for x, y in zip(t, lines)]
-    return out, fb
+        return [x or y for x, y in zip(t, lines)], fb
+    with ThreadPoolExecutor(3) as ex:  # 三批并发，掩盖单次请求的延迟
+        res = list(ex.map(one, batches))
+    return [x for r, _ in res for x in r], sum(f for _, f in res)
 
 def send_backup(it, srt):
     # 用 Bot API 把字幕作为回复发到视频消息下备份；Otter bot 自己发的消息不会触发网盘 webhook
