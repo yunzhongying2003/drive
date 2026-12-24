@@ -45,7 +45,8 @@ def sig_ok(h):
 
 def drive_headers(ctype="application/json"):
     ts = str(int(time.time()))
-    return {"X-Subs-Ts": ts, "Content-Type": ctype,
+    # 必须带 UA：Cloudflare 会以 1010 拦截 Python 默认 UA
+    return {"X-Subs-Ts": ts, "Content-Type": ctype, "User-Agent": "OtterHub-Subs/1.0",
             "X-Subs-Sig": hmac.new(SECRET.encode(), f"subs:{ts}".encode(), hashlib.sha256).hexdigest()}
 
 
@@ -57,7 +58,9 @@ def drive(method, path, data, ctype="application/json", timeout=300):
             return json.load(urllib.request.urlopen(req, timeout=timeout))
         except urllib.error.HTTPError as e:
             msg = e.read()[:300].decode(errors="replace")
-            if e.code in (429, 500, 502, 503, 504) and i < 3:
+            if "daily free allocation" in msg:
+                raise RuntimeError("今日 Workers AI 免费额度已用完（北京时间 08:00 重置）")
+            if e.code in (424, 429, 500, 502, 503, 504) and i < 3:
                 time.sleep(10 * (i + 1)); continue
             raise RuntimeError(f"{path} {e.code} {msg}")
         except (urllib.error.URLError, TimeoutError) as e:
