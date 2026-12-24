@@ -74,19 +74,29 @@ tgloop = asyncio.new_event_loop()
 threading.Thread(target=tgloop.run_forever, daemon=True).start()
 tg = Client("otter", api_id=int(S["TG_API_ID"]), api_hash=S["TG_API_HASH"], bot_token=S["OTTER_BOT_TOKEN"],
             in_memory=True, no_updates=True)
-asyncio.run_coroutine_threadsafe(tg.start(), tgloop).result()
+asyncio.run_coroutine_threadsafe(tg.start(), tgloop).result(timeout=120)
+print("Telegram 已连接：", asyncio.run_coroutine_threadsafe(tg.get_me(), tgloop).result(timeout=60).username, flush=True)
 
 def download(it):
     path = f"{WORK}/{it['messageId']}.bin"
+    last = {"t": 0}
+    def progress(cur, total):
+        if time.time() - last["t"] > 30:
+            last["t"] = time.time(); print(f"  ⬇ {it['name']}：{cur/2**20:.0f}/{total/2**20:.0f} MB", flush=True)
     async def go():
         m = await tg.get_messages(int(it["chatId"]), it["messageId"])
-        await tg.download_media(m, file_name=path)
+        if not (m and (m.video or m.document)): raise RuntimeError("频道里找不到这条消息")
+        await tg.download_media(m, file_name=path, progress=progress)
+    limit = 300 + it["size"] / (0.3 * 2**20)  # 按 0.3 MB/s 兜底，超时就重试
     for i in range(3):
+        fut = asyncio.run_coroutine_threadsafe(go(), tgloop)
         try:
-            asyncio.run_coroutine_threadsafe(go(), tgloop).result()
+            print(f"  ⬇ 开始下载 {it['name']}（第 {i+1} 次）", flush=True)
+            fut.result(timeout=limit)
             return path
         except Exception as e:
-            msg = str(e); print("  下载重试", i + 1, msg[:120])
+            fut.cancel()
+            msg = str(e) or type(e).__name__; print("  下载重试", i + 1, msg[:160], flush=True)
             w = re.search(r"wait of (\\d+)", msg); time.sleep(int(w.group(1)) + 5 if w else 15)
     raise RuntimeError("下载失败")
 
