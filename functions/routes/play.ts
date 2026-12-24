@@ -4,6 +4,7 @@ import { verifyJWT } from "@utils/auth";
 import { DBAdapterFactory } from "@utils/db-adapter";
 import { fail, ok, failResponse } from "@utils/response";
 import { hmacSha256Hex, safeEqual } from "@utils/sign";
+import { getSub, requestSubtitle, subLink } from "./subs";
 
 /**
  * 外部播放器（VLC / PotPlayer / MX Player / Infuse 等）用的免登录播放链接。
@@ -62,7 +63,22 @@ playRoutes.get("/link/:key", async (c) => {
   const origin = new URL(c.req.url).origin;
   const url = `${origin}/play/${encodeURIComponent(key)}/${exp}/${sig}/${name}`;
 
-  return ok(c, { url, expiresAt: exp * 1000, fileName: item.metadata.fileName });
+  // 字幕：已有则附上外挂链接；视频还没有字幕时，开播即在后台排队生成（不阻塞返回）
+  let subUrl: string | undefined;
+  if (key.startsWith("video:")) {
+    if (await getSub(c.env, key)) {
+      subUrl = await subLink(c.env, origin, key, item.metadata.fileName || key);
+    } else if (item.metadata.tgStream) {
+      const job = requestSubtitle(c.env, key, item.metadata).catch(() => null);
+      try {
+        c.executionCtx.waitUntil(job);
+      } catch {
+        await job;
+      }
+    }
+  }
+
+  return ok(c, { url, expiresAt: exp * 1000, fileName: item.metadata.fileName, subUrl });
 });
 
 playRoutes.get("/:key/:exp/:sig/:name", async (c) => {
