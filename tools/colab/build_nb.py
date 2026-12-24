@@ -59,8 +59,7 @@ P = r.json()
 items = sorted(P["items"], key=lambda x: x["size"])[:MAX_VIDEOS]
 print(f"视频 {P['total']} 部，已有字幕 {P['done']} 部，待处理 {len(P['items'])} 部；本次处理 {len(items)} 部")"""),
 code("""#@title 3. 识别、翻译、保存（可中断，重跑会跳过已完成）
-import asyncio, os, re, subprocess, time, threading, queue, json, shutil
-from pyrogram import Client
+import os, re, sys, glob, subprocess, time, threading, queue, json
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 
 print("加载识别模型（首次需下载约 3GB，几分钟）…", flush=True)
@@ -69,41 +68,85 @@ pipe = BatchedInferencePipeline(model=model)
 print("模型就绪", flush=True)
 WORK = "/content/work"; os.makedirs(WORK, exist_ok=True)
 
-# ---- Telegram 下载：pyrogram 跑在独立线程的事件循环里 ----
-tgloop = asyncio.new_event_loop()
-threading.Thread(target=tgloop.run_forever, daemon=True).start()
-async def make_client():
-    # 必须在 tgloop 里创建：pyrogram 在构造时记住当前事件循环，放在笔记本主循环里会卡死
-    c = Client("otter", api_id=int(S["TG_API_ID"]), api_hash=S["TG_API_HASH"], bot_token=S["OTTER_BOT_TOKEN"],
-               in_memory=True, no_updates=True)
-    await c.start()
-    return c, (await c.get_me()).username
-# 注意：pyrogram 的方法只能在 tgloop 的协程里调用（直接在主线程调用会被它的同步包装塞进主循环）
-tg, me = asyncio.run_coroutine_threadsafe(make_client(), tgloop).result(timeout=180)
-print("Telegram 已连接：@" + me, flush=True)
+# ---- Telegram 下载：单独的进程（tgdl.py），领先识别最多 2 部 ----
+import json as _json
+TGDL = r'''# 独立进程：用 bot 从 Telegram 频道按顺序下载视频，最多领先 AHEAD 部。
+# 用法：python tgdl.py items.json workdir；环境变量 TG_API_ID TG_API_HASH TG_BOT_TOKEN
+# 产出：workdir/<messageId>.bin（下载完成后改名），失败写 workdir/<messageId>.err；日志打印到 stdout
+import asyncio, glob, json, logging, os, sys, time
 
-def download(it):
-    path = f"{WORK}/{it['messageId']}.bin"
-    last = {"t": 0}
-    def progress(cur, total):
-        if time.time() - last["t"] > 30:
-            last["t"] = time.time(); print(f"  ⬇ {it['name']}：{cur/2**20:.0f}/{total/2**20:.0f} MB", flush=True)
-    async def go():
-        m = await tg.get_messages(int(it["chatId"]), it["messageId"])
-        if not (m and (m.video or m.document)): raise RuntimeError("频道里找不到这条消息")
-        await tg.download_media(m, file_name=path, progress=progress)
-    limit = 300 + it["size"] / (0.3 * 2**20)  # 按 0.3 MB/s 兜底，超时就重试
-    for i in range(3):
-        fut = asyncio.run_coroutine_threadsafe(go(), tgloop)
-        try:
-            print(f"  ⬇ 开始下载 {it['name']}（第 {i+1} 次）", flush=True)
-            fut.result(timeout=limit)
-            return path
-        except Exception as e:
-            fut.cancel()
-            msg = str(e) or type(e).__name__; print("  下载重试", i + 1, msg[:160], flush=True)
-            w = re.search(r"wait of (\\d+)", msg); time.sleep(int(w.group(1)) + 5 if w else 15)
-    raise RuntimeError("下载失败")
+logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+from pyrogram import Client
+
+AHEAD = 2
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+async def main(items, work):
+    log("连接 Telegram…")
+    app = Client("dl", api_id=int(os.environ["TG_API_ID"]), api_hash=os.environ["TG_API_HASH"],
+                 bot_token=os.environ["TG_BOT_TOKEN"], in_memory=True, no_updates=True)
+    await asyncio.wait_for(app.start(), 120)
+    me = await app.get_me()
+    log(f"已连接 @{me.username}")
+    for it in items:
+        mid = it["messageId"]
+        while len(glob.glob(f"{work}/*.bin")) + len(glob.glob(f"{work}/*.wav")) >= AHEAD:
+            await asyncio.sleep(3)
+        part, final = f"{work}/{mid}.part", f"{work}/{mid}.bin"
+        for i in range(3):
+            try:
+                m = await app.get_messages(int(it["chatId"]), mid)
+                if not (m and (m.video or m.document)):
+                    raise RuntimeError("频道里找不到这条消息")
+                t0, last = time.time(), [0.0]
+
+                def prog(cur, total):
+                    if time.time() - last[0] > 30:
+                        last[0] = time.time()
+                        log(f"⬇ {mid} {cur / 2**20:.0f}/{total / 2**20:.0f} MB")
+
+                limit = 300 + it["size"] / (0.3 * 2**20)
+                await asyncio.wait_for(app.download_media(m, file_name=part, progress=prog), limit)
+                os.rename(part, final)
+                log(f"✓ {mid} {it['size'] / 2**20:.0f} MB，{(it['size'] / 2**20) / max(time.time() - t0, 1):.1f} MB/s")
+                break
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"
+                log(f"✗ {mid} 第 {i + 1} 次：{msg[:200]}")
+                wait = getattr(e, "value", None)
+                await asyncio.sleep((int(wait) + 5) if isinstance(wait, int) else 15)
+        else:
+            open(f"{work}/{mid}.err", "w").write("下载失败")
+    log("全部下载结束")
+    await app.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main(json.load(open(sys.argv[1])), sys.argv[2]))
+'''
+open("/content/tgdl.py", "w").write(TGDL)
+for f in glob.glob(f"{WORK}/*"): os.remove(f)
+_json.dump(items, open("/content/items.json", "w"))
+env = dict(os.environ, TG_API_ID=S["TG_API_ID"], TG_API_HASH=S["TG_API_HASH"], TG_BOT_TOKEN=S["OTTER_BOT_TOKEN"])
+dl_log = open("/content/tgdl.log", "w")
+dl = subprocess.Popen([sys.executable, "/content/tgdl.py", "/content/items.json", WORK], env=env, stdout=dl_log, stderr=subprocess.STDOUT)
+def tail(n=3):
+    try: return "".join(open("/content/tgdl.log").readlines()[-n:]).rstrip()
+    except Exception: return ""
+
+def wait_download(it):
+    mid, shown, t0 = it["messageId"], "", time.time()
+    while True:
+        if os.path.exists(f"{WORK}/{mid}.bin"): return f"{WORK}/{mid}.bin"
+        if os.path.exists(f"{WORK}/{mid}.err"): raise RuntimeError("下载失败：" + tail(2))
+        if dl.poll() is not None: raise RuntimeError("下载进程已退出：" + tail(5))
+        t = tail(1)
+        if t and t != shown: print("  " + t, flush=True); shown = t
+        time.sleep(5)
 
 def to_wav(src):
     dst = src + ".wav"
@@ -175,21 +218,19 @@ def translate(segs, src):
     return out, fb
 
 def send_backup(it, srt):
-    # 把字幕作为回复发到视频消息下面备份；Otter bot 自己发的消息不会触发网盘 webhook，不会被重复登记
+    # 用 Bot API 把字幕作为回复发到视频消息下备份；Otter bot 自己发的消息不会触发网盘 webhook
     base = os.path.splitext(it["name"] or str(it["messageId"]))[0]
     base = "".join("_" if ch in '\\\\/:*?"<>|' else ch for ch in base)
-    path = f"{WORK}/{base}.zh.srt"
-    with open(path, "w", encoding="utf-8-sig") as f: f.write(srt)
-    async def go():
-        await tg.send_document(int(it["chatId"]), path, reply_to_message_id=it["messageId"],
-                               caption="AI 字幕（简体中文）", disable_notification=True)
     try:
-        asyncio.run_coroutine_threadsafe(go(), tgloop).result(timeout=120)
-        return True
+        r = requests.post(f"https://api.telegram.org/bot{S['OTTER_BOT_TOKEN']}/sendDocument", timeout=60,
+                          data={"chat_id": it["chatId"], "reply_to_message_id": it["messageId"],
+                                "caption": "AI 字幕（简体中文）", "disable_notification": "true"},
+                          files={"document": (base + ".zh.srt", ("\\ufeff" + srt).encode("utf-8"), "application/x-subrip")})
+        if r.ok and r.json().get("ok"): return True
+        print("  Telegram 备份失败：", r.text[:160])
     except Exception as e:
-        print("  Telegram 备份失败：", str(e)[:120]); return False
-    finally:
-        os.remove(path)
+        print("  Telegram 备份失败：", str(e)[:160])
+    return False
 
 def ts(t):
     ms = int(round(t * 1000)); h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
@@ -199,7 +240,7 @@ def ts(t):
 q = queue.Queue(maxsize=1)
 def prefetch():
     for it in items:
-        try: q.put((it, to_wav(download(it)), None))
+        try: q.put((it, to_wav(wait_download(it)), None))
         except Exception as e: q.put((it, None, e))
     q.put(None)
 threading.Thread(target=prefetch, daemon=True).start()
@@ -223,6 +264,7 @@ while (job := q.get()) is not None:
         fail += 1; print("  ✗", str(e)[:200])
     finally:
         if wav and os.path.exists(wav): os.remove(wav)
+dl.terminate()
 print(f"完成 {ok} 部，失败 {fail} 部")"""),
 ]
 
