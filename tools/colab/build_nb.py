@@ -273,7 +273,8 @@ while (job := q.get()) is not None:
     try:
         if err: raise err
         segs, lang = transcribe(wav)
-        if not segs: raise RuntimeError("没有识别到对白")
+        if not segs:  # 无对白也存一条占位，免得每次重跑都重新下载
+            segs, lang = [{"start": 0.0, "end": 3.0, "src": "（无对白）"}], TARGET
         zh, fb = (translate(segs, lang) if lang != TARGET else ([s["src"] for s in segs], 0))
         zh = [T2S.convert(t) for t in zh]  # 统一成简体
         srt = "".join(f"{n}\\n{ts(s['start'])} --> {ts(s['end'])}\\n{t}\\n\\n" for n, (s, t) in enumerate(zip(segs, zh), 1))
