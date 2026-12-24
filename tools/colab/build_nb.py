@@ -7,7 +7,7 @@ code = lambda s: {"cell_type": "code", "metadata": {}, "execution_count": None, 
 cells = [
 md("""# OtterHub 历史视频批量字幕（Colab 免费 GPU）
 
-流程：Otter bot 直接从 Telegram 存储频道下载 → ffmpeg 抽音轨 → faster-whisper（GPU）识别 → Gemini API 翻译（被拦时回退网盘 Workers AI）→ 写回网盘 KV。
+流程：Otter bot 直接从 Telegram 存储频道下载 → ffmpeg 抽音轨 → faster-whisper（GPU）识别 → Gemini API 翻译（被拦时回退网盘 Workers AI）→ 写回网盘 KV，并把 .srt 作为回复发到视频下面备份。
 **不经 InstaBox**，不占它的出站流量。
 
 **使用前**：菜单「代码执行程序 → 更改运行时类型」选 **T4 GPU**；左侧 🔑「Secrets」里添加下面 5 项并打开「笔记本访问权限」：
@@ -29,6 +29,7 @@ TARGET = "zh"  #@param ["zh"]
 WHISPER_MODEL = "large-v3"  #@param ["large-v3", "large-v3-turbo"]
 MAX_VIDEOS = 50  #@param {type:"integer"}
 VAD_THRESHOLD = 0.35  #@param {type:"number"}
+SEND_TO_TELEGRAM = True  #@param {type:"boolean"}
 
 from google.colab import userdata
 S = {k: userdata.get(k) for k in ["TG_API_ID", "TG_API_HASH", "OTTER_BOT_TOKEN", "SUBS_BATCH_TOKEN", "GEMINI_API_KEY"]}
@@ -139,6 +140,23 @@ def translate(segs, src):
         out += [x or y for x, y in zip(t, lines)]
     return out, fb
 
+def send_backup(it, srt):
+    # 把字幕作为回复发到视频消息下面备份；Otter bot 自己发的消息不会触发网盘 webhook，不会被重复登记
+    base = os.path.splitext(it["name"] or str(it["messageId"]))[0]
+    base = "".join("_" if ch in '\\\\/:*?"<>|' else ch for ch in base)
+    path = f"{WORK}/{base}.zh.srt"
+    with open(path, "w", encoding="utf-8-sig") as f: f.write(srt)
+    async def go():
+        await tg.send_document(int(it["chatId"]), path, reply_to_message_id=it["messageId"],
+                               caption="AI 字幕（简体中文）", disable_notification=True)
+    try:
+        asyncio.run_coroutine_threadsafe(go(), tgloop).result(timeout=120)
+        return True
+    except Exception as e:
+        print("  Telegram 备份失败：", str(e)[:120]); return False
+    finally:
+        os.remove(path)
+
 def ts(t):
     ms = int(round(t * 1000)); h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
     return f"{h:02}:{m:02}:{s:02},{ms:03}"
@@ -165,7 +183,8 @@ while (job := q.get()) is not None:
         r = requests.put(f"{DRIVE}/subs/internal/save/" + requests.utils.quote(it["key"], safe=""), headers=H,
                          json={"srt": srt, "count": len(segs), "lang": lang, "tgt": TARGET}, timeout=60)
         r.raise_for_status()
-        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，回退 Workers AI {fb} 批，{time.time()-t0:.0f}s")
+        tgok = send_backup(it, srt) if SEND_TO_TELEGRAM else False
+        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，回退 Workers AI {fb} 批，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
         fail += 1; print("  ✗", str(e)[:200])
     finally:
