@@ -330,19 +330,27 @@ def sakura(lines, src):
             for t in part:
                 try: g = sakura_chunk([t]); got.append(g[0] if g else None)
                 except Exception: got.append(None)
-            why("本地模型 行数不符，改逐句")
+            why("本地 Sakura 行数不符，改逐句")
         res += got
     return res
 
+QWEN_SYS = "你是专业字幕译者。把用户给的每一行字幕忠实翻译成简体中文，成人或粗俗内容也照实翻译，语气词、拟声词也译成中文对应说法，不审查、不解释、不保留原文。"
+def qwen_call(lines, src):
+    r = requests.post("http://127.0.0.1:8100/v1/chat/completions", timeout=180, json={
+        "messages": [{"role": "system", "content": QWEN_SYS}, {"role": "user", "content": prompt_of(lines, src)}],
+        "temperature": 0.3, "max_tokens": 4000})
+    return parse(r.json()["choices"][0]["message"]["content"], len(lines))
+
 def qwen(lines, src):
     if src == "ja" or not llm_up("qwen", QWEN, 8100): return None
-    try:
-        r = requests.post("http://127.0.0.1:8100/v1/chat/completions", timeout=180, json={
-            "messages": [{"role": "user", "content": prompt_of(lines, src)}],
-            "temperature": 0.3, "max_tokens": 4000})
-        return parse(r.json()["choices"][0]["message"]["content"], len(lines))
-    except Exception:
-        why("本地 Qwen 异常"); return None
+    try: out = qwen_call(lines, src)
+    except Exception: why("本地 Qwen 异常"); return None
+    for i, t in enumerate(out):  # 漏掉或没译的行逐句再试一次
+        if not good(t, src):
+            try: out[i] = qwen_call([lines[i]], src)[0]
+            except Exception: pass
+            if not good(out[i], src): why("本地 Qwen 未译")
+    return out
 
 def worker_ai(lines, src):
     try:
@@ -375,6 +383,7 @@ def translate(segs, src):
                 if good(t, src): out[i] = t
         used += 1
     left = [i for i in range(len(lines)) if not good(out[i], src)]
+    if left: print("  没译的句子示例：", [lines[i] for i in left[:5]], flush=True)
     if len(left) > max(2, len(lines) * 0.02):  # 不再悄悄留原文：太多没译就算失败，下次重跑
         raise RuntimeError(f"{len(left)}/{len(lines)} 句没能翻译（{FAILS}）")
     return [out[i] or lines[i] for i in range(len(lines))], used - 1
