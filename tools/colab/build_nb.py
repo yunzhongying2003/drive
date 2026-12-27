@@ -29,6 +29,8 @@ WHISPER_MODEL = "large-v3"  #@param ["large-v3", "large-v3-turbo"]
 MAX_VIDEOS = 50  #@param {type:"integer"}
 VAD_THRESHOLD = 0.35  #@param {type:"number"}
 SEND_TO_TELEGRAM = True  #@param {type:"boolean"}
+LOCAL_MT = True  #@param {type:"boolean"}
+# LOCAL_MT：日语句子被在线模型拒绝时，用 GPU 本地跑 SakuraLLM GalTransl-4B 兜底（首次用到时下载约 4 GB）
 
 from google.colab import userdata
 def _get(k):
@@ -267,6 +269,68 @@ def sensenova(lines, src):
         except Exception: why("日日新 返回异常"); return None
     return None
 
+# ---- 本地兜底：llama.cpp + SakuraLLM GalTransl-v4-4B（日译中专用，无审核），只在本机 127.0.0.1 上供本笔记本调用 ----
+import threading, subprocess, glob, tarfile
+LLAMA_REL = "b13731"
+SAKURA = ("SakuraLLM/GalTransl-v4-4B-2601", "Galtransl-v4-4B-2601.gguf")  # CC BY-NC-SA 4.0，仅限非商用
+SAKURA_SYS = "你是一个视觉小说翻译模型，可以通顺地使用给定的术语表以指定的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，注意不要混淆使役态和被动态的主语和宾语，不要擅自添加原文中没有的特殊符号，也不要擅自增加或减少换行。"
+_llm_lock = threading.Lock(); _llm = {"ok": None}
+def llm_up():
+    with _llm_lock:
+        if _llm["ok"] is not None: return _llm["ok"]
+        try:
+            print("  启动本地翻译模型（首次约 2–3 分钟）…", flush=True)
+            base = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_REL}/"
+            for f in [f"llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz", f"cudart-llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz"]:
+                p = "/content/" + f
+                if not os.path.exists(p):
+                    with requests.get(base + f, stream=True, timeout=60) as r, open(p, "wb") as o:
+                        r.raise_for_status()
+                        for b in r.iter_content(1 << 22): o.write(b)
+                    tarfile.open(p).extractall("/content/llama")
+            srv = glob.glob("/content/llama/*/llama-server")[0]
+            libs = ":".join(sorted({os.path.dirname(x) for x in glob.glob("/content/llama/*/*.so*")}))
+            from huggingface_hub import hf_hub_download
+            model = hf_hub_download(*SAKURA)
+            env = dict(os.environ, LD_LIBRARY_PATH=libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
+            subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", "8099"],
+                             stdout=open("/content/llama.log", "w"), stderr=subprocess.STDOUT, env=env)
+            for _ in range(180):
+                try:
+                    if requests.get("http://127.0.0.1:8099/health", timeout=2).ok: _llm["ok"] = True; break
+                except requests.RequestException: pass
+                time.sleep(1)
+            else: raise RuntimeError("超时，见 /content/llama.log")
+            print("  本地翻译模型就绪", flush=True)
+        except Exception as e:
+            print("  本地翻译模型启动失败：", str(e)[:200], flush=True); _llm["ok"] = False
+        return _llm["ok"]
+
+def sakura_chunk(lines):
+    r = requests.post("http://127.0.0.1:8099/v1/chat/completions", timeout=120, json={
+        "messages": [{"role": "system", "content": SAKURA_SYS},
+                     {"role": "user", "content": "根据以上术语表的对应关系和备注，结合历史剧情和上下文，将下面的文本从日文翻译成简体中文：\\n" + "\\n".join(lines)}],
+        "temperature": 0.3, "top_p": 0.8, "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}})
+    txt = re.sub(r"(?s)<think>.*?</think>", "", r.json()["choices"][0]["message"]["content"]).strip()
+    out = [t.strip() for t in txt.split("\\n")]
+    return out if len(out) == len(lines) else None
+
+def sakura(lines, src):
+    if src != "ja" or not LOCAL_MT or not llm_up(): return None
+    res = []
+    for i in range(0, len(lines), 8):  # 官方建议每次 7–10 句
+        part = lines[i:i + 8]
+        try: got = sakura_chunk(part)
+        except Exception: got = None
+        if got is None:  # 行数对不上就逐句翻
+            got = []
+            for t in part:
+                try: g = sakura_chunk([t]); got.append(g[0] if g else None)
+                except Exception: got.append(None)
+            why("本地模型 行数不符，改逐句")
+        res += got
+    return res
+
 def worker_ai(lines, src):
     try:
         r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
@@ -275,8 +339,8 @@ def worker_ai(lines, src):
     except Exception:
         why("Workers AI 异常"); return None
 
-# 顺序：Flash-Lite → 日日新 → Gemma → Workers AI；每一级只补上一级没译好的行
-PROVIDERS = ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova]
+# 顺序：Flash-Lite → 日日新 → 本地 Sakura（仅日语）→ Gemma → Workers AI；每一级只补上一级没译好的行
+PROVIDERS = ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova, sakura]
              + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
 
 def good(t, src):
