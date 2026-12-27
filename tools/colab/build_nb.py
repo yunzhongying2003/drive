@@ -178,7 +178,8 @@ def split_cues(words, max_chars=18, max_dur=5.0, gap=0.6):
 ALLOWED = ["ja", "zh", "en", "ko"]  # 只在这几种语言里选，避免误判成爪哇语之类
 def transcribe(wav):
     audio = load_wav(wav)
-    kw = dict(batch_size=16, vad_filter=True, word_timestamps=True, condition_on_previous_text=False,
+    kw = dict(batch_size=8,  # T4 只有 15 GB，还要给本地翻译模型留显存
+              vad_filter=True, word_timestamps=True, condition_on_previous_text=False,
               vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500})
     segs, info = pipe.transcribe(audio, **kw)
     if info.language not in ALLOWED:
@@ -278,9 +279,20 @@ SAKURA = ("SakuraLLM/GalTransl-v4-4B-2601", "Galtransl-v4-4B-2601.gguf")  # CC B
 SAKURA_SYS = "你是一个视觉小说翻译模型，可以通顺地使用给定的术语表以指定的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，注意不要混淆使役态和被动态的主语和宾语，不要擅自添加原文中没有的特殊符号，也不要擅自增加或减少换行。"
 QWEN = ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q6_K.gguf")  # 英语、韩语用（Apache-2.0）
 _llm_lock = threading.Lock(); _llm = {}
+_procs = {}
+def llm_stop(name):
+    p = _procs.pop(name, None)
+    if p:
+        p.terminate()
+        try: p.wait(15)
+        except Exception: p.kill()
+    _llm.pop(name, None)
+
 def llm_up(name, repo_file, port):
     with _llm_lock:
-        if name in _llm: return _llm[name]
+        if _llm.get(name): return True
+        if name in _llm and not _llm[name]: return False
+        for other in [n for n in list(_procs) if n != name]: llm_stop(other)  # 同时只留一个本地模型，省显存
         try:
             print(f"  启动本地翻译模型 {name}（首次约 2–3 分钟）…", flush=True)
             base = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_REL}/"
@@ -296,7 +308,7 @@ def llm_up(name, repo_file, port):
             from huggingface_hub import hf_hub_download
             model = hf_hub_download(*repo_file)
             env = dict(os.environ, LD_LIBRARY_PATH=libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
-            subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", str(port)],
+            _procs[name] = subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "4096", "-np", "2", "--host", "127.0.0.1", "--port", str(port)],
                              stdout=open(f"/content/llama-{name}.log", "w"), stderr=subprocess.STDOUT, env=env)
             for _ in range(180):
                 try:
@@ -436,9 +448,13 @@ while (job := q.get()) is not None:
         ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，动用备用 {fb} 级，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
         fail += 1; print("  ✗", str(e)[:200])
+        if "CUDA" in str(e) or "cuda" in str(e):  # 显存出错后 GPU 状态已坏，后面的都会失败
+            print("GPU 出错，已停止。请点「运行时 → 断开连接并删除运行时」后重新全部运行，会从这部继续。", flush=True)
+            break
     finally:
         if wav and os.path.exists(wav): os.remove(wav)
 dl.terminate()
+for n in list(_procs): llm_stop(n)  # 跑完释放显存
 print(f"完成 {ok} 部，失败 {fail} 部"); print("翻译失败原因：", FAILS or "无")"""),
 ]
 
