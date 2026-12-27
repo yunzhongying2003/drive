@@ -18,11 +18,10 @@ md("""# OtterHub 历史视频批量字幕（Colab 免费 GPU）
 | `OTTER_BOT_TOKEN` | @golookdown_bot 的 token |
 | `SUBS_BATCH_TOKEN` | 批量口令（与网盘环境变量相同） |
 | `GEMINI_API_KEY` | aistudio.google.com 申请的免费 key |
+| `SENSENOVA_API_KEY` | 可选：商汤日日新 key（token.sensenova.cn），Gemini 失败时接手 |
 
 然后「全部运行」。中途断开没关系，重新运行会自动跳过已完成的视频。按 Colab 规定，运行期间请保持页面打开。"""),
-code("""#@title 1. 安装依赖
-!pip -q install faster-whisper==1.1.1 pyrofork tgcrypto requests
-!nvidia-smi --query-gpu=name,memory.total --format=csv"""),
+code(open(__file__.rsplit("/",1)[0] + "/cell1.py" if "/" in __file__ else "cell1.py").read().rstrip("\n")),
 code("""#@title 2. 设置
 DRIVE = "https://drive.golook.eu.org"  #@param {type:"string"}
 TARGET = "zh"  #@param ["zh"]
@@ -30,9 +29,14 @@ WHISPER_MODEL = "large-v3"  #@param ["large-v3", "large-v3-turbo"]
 MAX_VIDEOS = 50  #@param {type:"integer"}
 VAD_THRESHOLD = 0.35  #@param {type:"number"}
 SEND_TO_TELEGRAM = True  #@param {type:"boolean"}
+LOCAL_MT = True  #@param {type:"boolean"}
+# LOCAL_MT：日语句子被在线模型拒绝时，用 GPU 本地跑 SakuraLLM GalTransl-4B 兜底（首次用到时下载约 4 GB）
 
 from google.colab import userdata
-S = {k: userdata.get(k) for k in ["TG_API_ID", "TG_API_HASH", "OTTER_BOT_TOKEN", "SUBS_BATCH_TOKEN", "GEMINI_API_KEY"]}
+def _get(k):
+    try: return userdata.get(k)
+    except Exception: return None  # 可选项没设也能跑
+S = {k: _get(k) for k in ["TG_API_ID", "TG_API_HASH", "OTTER_BOT_TOKEN", "SUBS_BATCH_TOKEN", "GEMINI_API_KEY", "SENSENOVA_API_KEY"]}
 H = {"Authorization": f"Bearer {S['SUBS_BATCH_TOKEN']}", "User-Agent": "OtterHub-Colab/1.0"}
 
 import requests
@@ -42,53 +46,151 @@ P = r.json()
 items = sorted(P["items"], key=lambda x: x["size"])[:MAX_VIDEOS]
 print(f"视频 {P['total']} 部，已有字幕 {P['done']} 部，待处理 {len(P['items'])} 部；本次处理 {len(items)} 部")"""),
 code("""#@title 3. 识别、翻译、保存（可中断，重跑会跳过已完成）
-import asyncio, os, re, subprocess, time, threading, queue, json, shutil
-from pyrogram import Client
+import os, re, sys, glob, subprocess, time, threading, queue, json
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 
+print("加载识别模型（首次需下载约 3GB，几分钟）…", flush=True)
 model = WhisperModel(WHISPER_MODEL, device="cuda", compute_type="float16")
 pipe = BatchedInferencePipeline(model=model)
+print("模型就绪", flush=True)
 WORK = "/content/work"; os.makedirs(WORK, exist_ok=True)
+import opencc; T2S = opencc.OpenCC("t2s")
 
-# ---- Telegram 下载：pyrogram 跑在独立线程的事件循环里 ----
-tgloop = asyncio.new_event_loop()
-threading.Thread(target=tgloop.run_forever, daemon=True).start()
-tg = Client("otter", api_id=int(S["TG_API_ID"]), api_hash=S["TG_API_HASH"], bot_token=S["OTTER_BOT_TOKEN"],
-            in_memory=True, no_updates=True)
-asyncio.run_coroutine_threadsafe(tg.start(), tgloop).result()
+# ---- Telegram 下载：单独的进程（tgdl.py），领先识别最多 2 部 ----
+import json as _json
+TGDL = r'''# 独立进程：用 bot 从 Telegram 频道按顺序下载视频，最多领先 AHEAD 部。
+# 用法：python tgdl.py items.json workdir；环境变量 TG_API_ID TG_API_HASH TG_BOT_TOKEN
+# 产出：workdir/<messageId>.bin（下载完成后改名），失败写 workdir/<messageId>.err；日志打印到 stdout
+import asyncio, glob, json, logging, os, sys, time
 
-def download(it):
-    path = f"{WORK}/{it['messageId']}.bin"
-    async def go():
-        m = await tg.get_messages(int(it["chatId"]), it["messageId"])
-        await tg.download_media(m, file_name=path)
-    for i in range(3):
-        try:
-            asyncio.run_coroutine_threadsafe(go(), tgloop).result()
-            return path
-        except Exception as e:
-            msg = str(e); print("  下载重试", i + 1, msg[:120])
-            w = re.search(r"wait of (\\d+)", msg); time.sleep(int(w.group(1)) + 5 if w else 15)
-    raise RuntimeError("下载失败")
+logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+from pyrogram import Client
+
+AHEAD = 2
+
+
+def log(*a):
+    print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+async def main(items, work):
+    log("连接 Telegram…")
+    app = Client("dl", api_id=int(os.environ["TG_API_ID"]), api_hash=os.environ["TG_API_HASH"],
+                 bot_token=os.environ["TG_BOT_TOKEN"], in_memory=True, no_updates=True)
+    await asyncio.wait_for(app.start(), 120)
+    me = await app.get_me()
+    log(f"已连接 @{me.username}")
+    for it in items:
+        mid = it["messageId"]
+        while len(glob.glob(f"{work}/*.bin")) + len(glob.glob(f"{work}/*.wav")) >= AHEAD:
+            await asyncio.sleep(3)
+        part, final = f"{work}/{mid}.part", f"{work}/{mid}.bin"
+        for i in range(3):
+            try:
+                m = await app.get_messages(int(it["chatId"]), mid)
+                if not (m and (m.video or m.document)):
+                    raise RuntimeError("频道里找不到这条消息")
+                t0, last = time.time(), [0.0]
+
+                def prog(cur, total):
+                    if time.time() - last[0] > 30:
+                        last[0] = time.time()
+                        log(f"⬇ {mid} {cur / 2**20:.0f}/{total / 2**20:.0f} MB")
+
+                limit = 300 + it["size"] / (0.3 * 2**20)
+                await asyncio.wait_for(app.download_media(m, file_name=part, progress=prog), limit)
+                os.rename(part, final)
+                log(f"✓ {mid} {it['size'] / 2**20:.0f} MB，{(it['size'] / 2**20) / max(time.time() - t0, 1):.1f} MB/s")
+                break
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"
+                log(f"✗ {mid} 第 {i + 1} 次：{msg[:200]}")
+                wait = getattr(e, "value", None)
+                await asyncio.sleep((int(wait) + 5) if isinstance(wait, int) else 15)
+        else:
+            open(f"{work}/{mid}.err", "w").write("下载失败")
+    log("全部下载结束")
+    await app.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main(json.load(open(sys.argv[1])), sys.argv[2]))
+'''
+open("/content/tgdl.py", "w").write(TGDL)
+for f in glob.glob(f"{WORK}/*"): os.remove(f)
+_json.dump(items, open("/content/items.json", "w"))
+env = dict(os.environ, TG_API_ID=S["TG_API_ID"], TG_API_HASH=S["TG_API_HASH"], TG_BOT_TOKEN=S["OTTER_BOT_TOKEN"])
+dl_log = open("/content/tgdl.log", "w")
+dl = subprocess.Popen([sys.executable, "/content/tgdl.py", "/content/items.json", WORK], env=env, stdout=dl_log, stderr=subprocess.STDOUT)
+def tail(n=3):
+    try: return "".join(open("/content/tgdl.log").readlines()[-n:]).rstrip()
+    except Exception: return ""
+
+def wait_download(it):
+    mid, shown, t0 = it["messageId"], "", time.time()
+    while True:
+        if os.path.exists(f"{WORK}/{mid}.bin"): return f"{WORK}/{mid}.bin"
+        if os.path.exists(f"{WORK}/{mid}.err"): raise RuntimeError("下载失败：" + tail(2))
+        if dl.poll() is not None: raise RuntimeError("下载进程已退出：" + tail(5))
+        t = tail(1)
+        if t and t != shown: print("  " + t, flush=True); shown = t
+        time.sleep(5)
 
 def to_wav(src):
     dst = src + ".wav"
-    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", dst], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", dst], check=True)
     os.remove(src)
     return dst
 
 # ---- 识别 ----
 BAD = re.compile(r"ご視聴ありがとうございました|チャンネル登録|字幕|Thank you for watching|请不吝点赞|订阅")
+def load_wav(wav):
+    # 自己读 16k 单声道 wav，避开 faster-whisper 调用新版 PyAV 时的 metadata_errors 报错
+    import wave, numpy as np
+    with wave.open(wav, "rb") as w:
+        return np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
+
+PUNCT = set("。！？!?…，,、；;")
+def split_cues(words, max_chars=18, max_dur=5.0, gap=0.6):
+    # 按词时间戳切成短字幕：遇到停顿、标点、过长或过久就断开
+    cues, cur = [], []
+    def flush():
+        if cur:
+            t = "".join(w.word for w in cur).strip()
+            if t: cues.append({"start": cur[0].start, "end": cur[-1].end, "src": t})
+        cur.clear()
+    for w in words:
+        if cur and (w.start - cur[-1].end > gap or w.end - cur[0].start > max_dur
+                    or len("".join(x.word for x in cur).strip()) >= max_chars):
+            flush()
+        cur.append(w)
+        if w.word.strip()[-1:] in PUNCT: flush()
+    flush()
+    merged = []  # 一两个字的碎片并回前一条
+    for c in cues:
+        if merged and len(c["src"]) <= 2 and c["start"] - merged[-1]["end"] < gap:
+            merged[-1]["src"] += c["src"]; merged[-1]["end"] = c["end"]
+        else:
+            merged.append(c)
+    return merged
+
+ALLOWED = ["ja", "zh", "en", "ko"]  # 只在这几种语言里选，避免误判成爪哇语之类
 def transcribe(wav):
-    segs, info = pipe.transcribe(wav, batch_size=16, vad_filter=True,
-                                 vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500},
-                                 condition_on_previous_text=False)
+    audio = load_wav(wav)
+    kw = dict(batch_size=16, vad_filter=True, word_timestamps=True, condition_on_previous_text=False,
+              vad_parameters={"threshold": VAD_THRESHOLD, "min_silence_duration_ms": 500})
+    segs, info = pipe.transcribe(audio, **kw)
+    if info.language not in ALLOWED:
+        probs = dict(info.all_language_probs or [])
+        lang = max(ALLOWED, key=lambda l: probs.get(l, 0))
+        print(f"  语言识别为 {info.language}，改按 {lang} 重新识别", flush=True)
+        segs, info = pipe.transcribe(audio, language=lang, **kw)
     out = []
     for s in segs:
-        t = s.text.strip()
-        if not t or BAD.search(t) or s.no_speech_prob > 0.8: continue
-        if len(out) >= 2 and t == out[-1]["src"] == out[-2]["src"]: continue
-        out.append({"start": s.start, "end": s.end, "src": t})
+        if not s.text.strip() or BAD.search(s.text) or s.no_speech_prob > 0.8: continue
+        for c in (split_cues(s.words) if s.words else [{"start": s.start, "end": s.end, "src": s.text.strip()}]):
+            if len(out) >= 2 and c["src"] == out[-1]["src"] == out[-2]["src"]: continue
+            out.append(c)
     return out, info.language
 
 # ---- 翻译：Gemini 免费 API，失败回退网盘 Workers AI ----
@@ -96,66 +198,186 @@ GEM = "https://generativelanguage.googleapis.com/v1beta"
 def pick_models():
     r = requests.get(f"{GEM}/models", params={"key": S["GEMINI_API_KEY"], "pageSize": 200}, timeout=30).json()
     names = [m["name"].split("/")[-1] for m in r.get("models", []) if "generateContent" in m.get("supportedGenerationMethods", [])]
-    prefer = [n for n in names if n.startswith("gemma-4")] + [n for n in names if "flash-lite" in n]
-    return prefer or names[:1]
+    # Flash-Lite 最快（每天约 500 次），用完或超时再换 Gemma（每天约 14,400 次，但常常慢）
+    lite = [n for n in names if "flash-lite" in n and "preview" not in n][:1]
+    gemma = sorted([n for n in names if n.startswith("gemma-4")], key=lambda n: "a4b" not in n)
+    return (lite + gemma) or names[:1]
 MODELS = pick_models(); print("翻译模型：", MODELS[:3])
+DEAD = set()  # 今天额度已用完的模型
 SAFE = [{"category": c, "threshold": "BLOCK_NONE"} for c in
         ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]]
 LANG = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文"}
+
+NOTE = re.compile(r"\\s*[（(](?:Assuming|Note|注|Translation|译注)[^)）]*[)）]")
+KANA = re.compile(r"[\\u3040-\\u30ff\\uac00-\\ud7af]")  # 假名、韩文：译文里出现就算没译
 
 def parse(txt, n):
     got = {}
     for ln in txt.splitlines():
         m = re.match(r"^\\s*(\\d+)[.．、]\\s*(.*)$", ln)
-        if m: got[int(m.group(1))] = m.group(2).strip()
+        if m:
+            t = re.split(r"\\s*(?:->|→|=>)\\s*", m.group(2).strip())[-1]  # 模型偶尔输出“原文 -> 译文”
+            got[int(m.group(1))] = NOTE.sub("", t).strip(" *") or None
     return [got.get(i + 1) for i in range(n)]
 
-def gemini(lines, src):
-    prompt = (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”。\\n\\n"
-              + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
-    for mdl in MODELS:
-        for i in range(4):
-            r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=120,
-                              json={"contents": [{"parts": [{"text": prompt}]}], "safetySettings": SAFE})
-            if r.status_code == 429: time.sleep(20 * (i + 1)); continue
-            if r.status_code != 200: break
-            try:
-                out = parse(r.json()["candidates"][0]["content"]["parts"][0]["text"], len(lines))
-                if sum(x is not None for x in out) >= len(lines) * 0.8: return out
-            except Exception: pass
-            break
+def prompt_of(lines, src):
+    return (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”，不要重复原文，不要加任何说明。\\n\\n"
+            + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
+
+def retry_after(r, default):
+    m = re.search(r'"retryDelay":\\s*"(\\d+)', r.text)
+    return min(int(m.group(1)) + 1, 90) if m else default
+
+FAILS = {}  # 失败原因计数，跑完打印
+def why(k): FAILS[k] = FAILS.get(k, 0) + 1
+
+def gemini_one(mdl, lines, src):
+    if mdl in DEAD: return None
+    for i in range(3):
+        try:
+            r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=60,
+                              json={"contents": [{"parts": [{"text": prompt_of(lines, src)}]}], "safetySettings": SAFE})
+        except requests.RequestException:
+            why(f"{mdl} 超时"); return None
+        if r.status_code == 429:
+            if "PerDay" in r.text or "per day" in r.text.lower():
+                DEAD.add(mdl); why(f"{mdl} 日额度用完"); print(f"  {mdl} 今日额度用完", flush=True); return None
+            why(f"{mdl} 每分钟限额"); time.sleep(retry_after(r, 20 * (i + 1))); continue
+        if r.status_code != 200: why(f"{mdl} HTTP {r.status_code}"); return None
+        try:
+            c = r.json()["candidates"][0]
+            return parse(c["content"]["parts"][0]["text"], len(lines))
+        except Exception:
+            fr = (r.json().get("candidates") or [{}])[0].get("finishReason") or r.json().get("promptFeedback", {}).get("blockReason")
+            why(f"{mdl} 被拦截 {fr}"); return None
     return None
 
-def worker_ai(lines, src):
-    r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
-    return r.json()["lines"] if r.ok else None
+def sensenova(lines, src):
+    if not S.get("SENSENOVA_API_KEY"): return None
+    for i in range(3):
+        try:
+            r = requests.post("https://token.sensenova.cn/v1/chat/completions", timeout=90,
+                              headers={"Authorization": f"Bearer {S['SENSENOVA_API_KEY']}"},
+                              json={"model": "sensenova-6.8-flash-lite", "stream": False, "max_tokens": 4000,
+                                    "thinking": {"type": "disabled"},  # 关掉思考：约 2 秒一批
+                                    "messages": [{"role": "user", "content": prompt_of(lines, src)}]})
+        except requests.RequestException:
+            why("日日新 超时"); continue
+        if r.status_code == 429: why("日日新 限额"); time.sleep(20 * (i + 1)); continue
+        if r.status_code != 200: why(f"日日新 HTTP {r.status_code}"); return None
+        try: return parse(r.json()["choices"][0]["message"]["content"], len(lines))
+        except Exception: why("日日新 返回异常"); return None
+    return None
 
+# ---- 本地兜底：llama.cpp + SakuraLLM GalTransl-v4-4B（日译中专用，无审核），只在本机 127.0.0.1 上供本笔记本调用 ----
+import threading, subprocess, glob, tarfile
+LLAMA_REL = "b13731"
+SAKURA = ("SakuraLLM/GalTransl-v4-4B-2601", "Galtransl-v4-4B-2601.gguf")  # CC BY-NC-SA 4.0，仅限非商用
+SAKURA_SYS = "你是一个视觉小说翻译模型，可以通顺地使用给定的术语表以指定的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，注意不要混淆使役态和被动态的主语和宾语，不要擅自添加原文中没有的特殊符号，也不要擅自增加或减少换行。"
+_llm_lock = threading.Lock(); _llm = {"ok": None}
+def llm_up():
+    with _llm_lock:
+        if _llm["ok"] is not None: return _llm["ok"]
+        try:
+            print("  启动本地翻译模型（首次约 2–3 分钟）…", flush=True)
+            base = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_REL}/"
+            for f in [f"llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz", f"cudart-llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz"]:
+                p = "/content/" + f
+                if not os.path.exists(p):
+                    with requests.get(base + f, stream=True, timeout=60) as r, open(p, "wb") as o:
+                        r.raise_for_status()
+                        for b in r.iter_content(1 << 22): o.write(b)
+                    tarfile.open(p).extractall("/content/llama")
+            srv = glob.glob("/content/llama/*/llama-server")[0]
+            libs = ":".join(sorted({os.path.dirname(x) for x in glob.glob("/content/llama/*/*.so*")}))
+            from huggingface_hub import hf_hub_download
+            model = hf_hub_download(*SAKURA)
+            env = dict(os.environ, LD_LIBRARY_PATH=libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
+            subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", "8099"],
+                             stdout=open("/content/llama.log", "w"), stderr=subprocess.STDOUT, env=env)
+            for _ in range(180):
+                try:
+                    if requests.get("http://127.0.0.1:8099/health", timeout=2).ok: _llm["ok"] = True; break
+                except requests.RequestException: pass
+                time.sleep(1)
+            else: raise RuntimeError("超时，见 /content/llama.log")
+            print("  本地翻译模型就绪", flush=True)
+        except Exception as e:
+            print("  本地翻译模型启动失败：", str(e)[:200], flush=True); _llm["ok"] = False
+        return _llm["ok"]
+
+def sakura_chunk(lines):
+    r = requests.post("http://127.0.0.1:8099/v1/chat/completions", timeout=120, json={
+        "messages": [{"role": "system", "content": SAKURA_SYS},
+                     {"role": "user", "content": "根据以上术语表的对应关系和备注，结合历史剧情和上下文，将下面的文本从日文翻译成简体中文：\\n" + "\\n".join(lines)}],
+        "temperature": 0.3, "top_p": 0.8, "max_tokens": 1024, "chat_template_kwargs": {"enable_thinking": False}})
+    txt = re.sub(r"(?s)<think>.*?</think>", "", r.json()["choices"][0]["message"]["content"]).strip()
+    out = [t.strip() for t in txt.split("\\n")]
+    return out if len(out) == len(lines) else None
+
+def sakura(lines, src):
+    if src != "ja" or not LOCAL_MT or not llm_up(): return None
+    res = []
+    for i in range(0, len(lines), 8):  # 官方建议每次 7–10 句
+        part = lines[i:i + 8]
+        try: got = sakura_chunk(part)
+        except Exception: got = None
+        if got is None:  # 行数对不上就逐句翻
+            got = []
+            for t in part:
+                try: g = sakura_chunk([t]); got.append(g[0] if g else None)
+                except Exception: got.append(None)
+            why("本地模型 行数不符，改逐句")
+        res += got
+    return res
+
+def worker_ai(lines, src):
+    try:
+        r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
+        if not r.ok: why(f"Workers AI HTTP {r.status_code}"); return None
+        return [None if t == s else t for t, s in zip(r.json()["lines"], lines)]  # 原样返回的行不算译好
+    except Exception:
+        why("Workers AI 异常"); return None
+
+# 顺序：Flash-Lite → 日日新 → 本地 Sakura（仅日语）→ Gemma → Workers AI；每一级只补上一级没译好的行
+PROVIDERS = ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova, sakura]
+             + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
+
+def good(t, src):
+    return bool(t) and not KANA.search(t)
+
+from concurrent.futures import ThreadPoolExecutor
 def translate(segs, src):
-    out, fb = [], 0
-    for i in range(0, len(segs), 40):
-        lines = [s["src"] for s in segs[i:i + 40]]
-        t = gemini(lines, src)
-        if t is None: t = worker_ai(lines, src); fb += 1
-        t = t or lines
-        out += [x or y for x, y in zip(t, lines)]
-    return out, fb
+    lines = [s["src"] for s in segs]; out = [None] * len(lines); used = 0
+    for p in PROVIDERS:
+        todo = [i for i in range(len(lines)) if not good(out[i], src)]
+        if not todo: break
+        chunks = [todo[i:i + 30] for i in range(0, len(todo), 30)]
+        with ThreadPoolExecutor(2) as ex:  # 两批并发，少撞每分钟限额
+            res = list(ex.map(lambda c: p([lines[i] for i in c], src), chunks))
+        for c, r in zip(chunks, res):
+            for i, t in zip(c, r or []):
+                if good(t, src): out[i] = t
+        used += 1
+    left = [i for i in range(len(lines)) if not good(out[i], src)]
+    if len(left) > max(2, len(lines) * 0.02):  # 不再悄悄留原文：太多没译就算失败，下次重跑
+        raise RuntimeError(f"{len(left)}/{len(lines)} 句没能翻译（{FAILS}）")
+    return [out[i] or lines[i] for i in range(len(lines))], used - 1
 
 def send_backup(it, srt):
-    # 把字幕作为回复发到视频消息下面备份；Otter bot 自己发的消息不会触发网盘 webhook，不会被重复登记
+    # 用 Bot API 把字幕作为回复发到视频消息下备份；Otter bot 自己发的消息不会触发网盘 webhook
     base = os.path.splitext(it["name"] or str(it["messageId"]))[0]
     base = "".join("_" if ch in '\\\\/:*?"<>|' else ch for ch in base)
-    path = f"{WORK}/{base}.zh.srt"
-    with open(path, "w", encoding="utf-8-sig") as f: f.write(srt)
-    async def go():
-        await tg.send_document(int(it["chatId"]), path, reply_to_message_id=it["messageId"],
-                               caption="AI 字幕（简体中文）", disable_notification=True)
     try:
-        asyncio.run_coroutine_threadsafe(go(), tgloop).result(timeout=120)
-        return True
+        r = requests.post(f"https://api.telegram.org/bot{S['OTTER_BOT_TOKEN']}/sendDocument", timeout=60,
+                          data={"chat_id": it["chatId"], "reply_to_message_id": it["messageId"],
+                                "caption": "AI 字幕（简体中文）", "disable_notification": "true"},
+                          files={"document": (base + ".zh.srt", ("\\ufeff" + srt).encode("utf-8"), "application/x-subrip")})
+        if r.ok and r.json().get("ok"): return True
+        print("  Telegram 备份失败：", r.text[:160])
     except Exception as e:
-        print("  Telegram 备份失败：", str(e)[:120]); return False
-    finally:
-        os.remove(path)
+        print("  Telegram 备份失败：", str(e)[:160])
+    return False
 
 def ts(t):
     ms = int(round(t * 1000)); h, ms = divmod(ms, 3600000); m, ms = divmod(ms, 60000); s, ms = divmod(ms, 1000)
@@ -165,7 +387,7 @@ def ts(t):
 q = queue.Queue(maxsize=1)
 def prefetch():
     for it in items:
-        try: q.put((it, to_wav(download(it)), None))
+        try: q.put((it, to_wav(wait_download(it)), None))
         except Exception as e: q.put((it, None, e))
     q.put(None)
 threading.Thread(target=prefetch, daemon=True).start()
@@ -177,19 +399,23 @@ while (job := q.get()) is not None:
     try:
         if err: raise err
         segs, lang = transcribe(wav)
-        if not segs: raise RuntimeError("没有识别到对白")
-        zh, fb = (translate(segs, lang) if lang != TARGET else ([s["src"] for s in segs], 0))
+        if not segs:  # 无对白也存一条占位，免得每次重跑都重新下载
+            segs, lang = [{"start": 0.0, "end": 3.0, "src": "（无对白）"}], TARGET
+        need = lang != TARGET or any(KANA.search(s["src"]) for s in segs)  # 识别成中文但夹着日语，也要翻译
+        zh, fb = (translate(segs, lang if lang != TARGET else "ja") if need else ([s["src"] for s in segs], 0))
+        zh = [T2S.convert(t) for t in zh]  # 统一成简体
         srt = "".join(f"{n}\\n{ts(s['start'])} --> {ts(s['end'])}\\n{t}\\n\\n" for n, (s, t) in enumerate(zip(segs, zh), 1))
         r = requests.put(f"{DRIVE}/subs/internal/save/" + requests.utils.quote(it["key"], safe=""), headers=H,
                          json={"srt": srt, "count": len(segs), "lang": lang, "tgt": TARGET}, timeout=60)
         r.raise_for_status()
         tgok = send_backup(it, srt) if SEND_TO_TELEGRAM else False
-        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，回退 Workers AI {fb} 批，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
+        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，动用备用 {fb} 级，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
         fail += 1; print("  ✗", str(e)[:200])
     finally:
         if wav and os.path.exists(wav): os.remove(wav)
-print(f"完成 {ok} 部，失败 {fail} 部")"""),
+dl.terminate()
+print(f"完成 {ok} 部，失败 {fail} 部"); print("翻译失败原因：", FAILS or "无")"""),
 ]
 
 nb = {"nbformat": 4, "nbformat_minor": 5, "cells": cells,
