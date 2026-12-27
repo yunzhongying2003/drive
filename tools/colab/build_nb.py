@@ -18,6 +18,7 @@ md("""# OtterHub 历史视频批量字幕（Colab 免费 GPU）
 | `OTTER_BOT_TOKEN` | @golookdown_bot 的 token |
 | `SUBS_BATCH_TOKEN` | 批量口令（与网盘环境变量相同） |
 | `GEMINI_API_KEY` | aistudio.google.com 申请的免费 key |
+| `SENSENOVA_API_KEY` | 可选：商汤日日新 key（token.sensenova.cn），Gemini 失败时接手 |
 
 然后「全部运行」。中途断开没关系，重新运行会自动跳过已完成的视频。按 Colab 规定，运行期间请保持页面打开。"""),
 code(open(__file__.rsplit("/",1)[0] + "/cell1.py" if "/" in __file__ else "cell1.py").read().rstrip("\n")),
@@ -30,7 +31,10 @@ VAD_THRESHOLD = 0.35  #@param {type:"number"}
 SEND_TO_TELEGRAM = True  #@param {type:"boolean"}
 
 from google.colab import userdata
-S = {k: userdata.get(k) for k in ["TG_API_ID", "TG_API_HASH", "OTTER_BOT_TOKEN", "SUBS_BATCH_TOKEN", "GEMINI_API_KEY"]}
+def _get(k):
+    try: return userdata.get(k)
+    except Exception: return None  # 可选项没设也能跑
+S = {k: _get(k) for k in ["TG_API_ID", "TG_API_HASH", "OTTER_BOT_TOKEN", "SUBS_BATCH_TOKEN", "GEMINI_API_KEY", "SENSENOVA_API_KEY"]}
 H = {"Authorization": f"Bearer {S['SUBS_BATCH_TOKEN']}", "User-Agent": "OtterHub-Colab/1.0"}
 
 import requests
@@ -202,56 +206,99 @@ SAFE = [{"category": c, "threshold": "BLOCK_NONE"} for c in
         ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]]
 LANG = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文"}
 
+NOTE = re.compile(r"\\s*[（(](?:Assuming|Note|注|Translation|译注)[^)）]*[)）]")
+KANA = re.compile(r"[\\u3040-\\u30ff\\uac00-\\ud7af]")  # 假名、韩文：译文里出现就算没译
+
 def parse(txt, n):
     got = {}
     for ln in txt.splitlines():
         m = re.match(r"^\\s*(\\d+)[.．、]\\s*(.*)$", ln)
         if m:
             t = re.split(r"\\s*(?:->|→|=>)\\s*", m.group(2).strip())[-1]  # 模型偶尔输出“原文 -> 译文”
-            got[int(m.group(1))] = t.strip(" *")
+            got[int(m.group(1))] = NOTE.sub("", t).strip(" *") or None
     return [got.get(i + 1) for i in range(n)]
 
-def gemini(lines, src):
-    prompt = (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”，不要重复原文，不要加任何说明。\\n\\n"
-              + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
-    for mdl in [m for m in MODELS if m not in DEAD]:
-        for i in range(2):
-            try:
-                r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=60,
-                                  json={"contents": [{"parts": [{"text": prompt}]}], "safetySettings": SAFE})
-            except requests.RequestException:
-                break  # 超时就换下一个模型，不在慢模型上干等
-            if r.status_code == 429:
-                if "PerDay" in r.text or "per day" in r.text.lower():
-                    DEAD.add(mdl); print(f"  {mdl} 今日额度用完，换模型", flush=True); break
-                time.sleep(15 * (i + 1)); continue
-            if r.status_code != 200: break
-            try:
-                out = parse(r.json()["candidates"][0]["content"]["parts"][0]["text"], len(lines))
-                if sum(x is not None for x in out) >= len(lines) * 0.8: return out
-            except Exception: pass
-            break
+def prompt_of(lines, src):
+    return (f"把下面每一行{LANG.get(src, '')}字幕翻译成简体中文，保持编号与行数一一对应，只输出“编号. 译文”，不要重复原文，不要加任何说明。\\n\\n"
+            + "\\n".join(f"{i+1}. {t}" for i, t in enumerate(lines)))
+
+def retry_after(r, default):
+    m = re.search(r'"retryDelay":\\s*"(\\d+)', r.text)
+    return min(int(m.group(1)) + 1, 90) if m else default
+
+FAILS = {}  # 失败原因计数，跑完打印
+def why(k): FAILS[k] = FAILS.get(k, 0) + 1
+
+def gemini_one(mdl, lines, src):
+    if mdl in DEAD: return None
+    for i in range(3):
+        try:
+            r = requests.post(f"{GEM}/models/{mdl}:generateContent", params={"key": S["GEMINI_API_KEY"]}, timeout=60,
+                              json={"contents": [{"parts": [{"text": prompt_of(lines, src)}]}], "safetySettings": SAFE})
+        except requests.RequestException:
+            why(f"{mdl} 超时"); return None
+        if r.status_code == 429:
+            if "PerDay" in r.text or "per day" in r.text.lower():
+                DEAD.add(mdl); why(f"{mdl} 日额度用完"); print(f"  {mdl} 今日额度用完", flush=True); return None
+            why(f"{mdl} 每分钟限额"); time.sleep(retry_after(r, 20 * (i + 1))); continue
+        if r.status_code != 200: why(f"{mdl} HTTP {r.status_code}"); return None
+        try:
+            c = r.json()["candidates"][0]
+            return parse(c["content"]["parts"][0]["text"], len(lines))
+        except Exception:
+            fr = (r.json().get("candidates") or [{}])[0].get("finishReason") or r.json().get("promptFeedback", {}).get("blockReason")
+            why(f"{mdl} 被拦截 {fr}"); return None
+    return None
+
+def sensenova(lines, src):
+    if not S.get("SENSENOVA_API_KEY"): return None
+    for i in range(3):
+        try:
+            r = requests.post("https://token.sensenova.cn/v1/chat/completions", timeout=90,
+                              headers={"Authorization": f"Bearer {S['SENSENOVA_API_KEY']}"},
+                              json={"model": "sensenova-6.8-flash-lite", "stream": False, "max_tokens": 4000,
+                                    "thinking": {"type": "disabled"},  # 关掉思考：约 2 秒一批
+                                    "messages": [{"role": "user", "content": prompt_of(lines, src)}]})
+        except requests.RequestException:
+            why("日日新 超时"); continue
+        if r.status_code == 429: why("日日新 限额"); time.sleep(20 * (i + 1)); continue
+        if r.status_code != 200: why(f"日日新 HTTP {r.status_code}"); return None
+        try: return parse(r.json()["choices"][0]["message"]["content"], len(lines))
+        except Exception: why("日日新 返回异常"); return None
     return None
 
 def worker_ai(lines, src):
     try:
         r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
-        return r.json()["lines"] if r.ok else None
+        if not r.ok: why(f"Workers AI HTTP {r.status_code}"); return None
+        return [None if t == s else t for t, s in zip(r.json()["lines"], lines)]  # 原样返回的行不算译好
     except Exception:
-        return None
+        why("Workers AI 异常"); return None
+
+# 顺序：Flash-Lite → 日日新 → Gemma → Workers AI；每一级只补上一级没译好的行
+PROVIDERS = ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova]
+             + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
+
+def good(t, src):
+    return bool(t) and not KANA.search(t)
 
 from concurrent.futures import ThreadPoolExecutor
 def translate(segs, src):
-    batches = [[s["src"] for s in segs[i:i + 40]] for i in range(0, len(segs), 40)]
-    def one(lines):
-        t = gemini(lines, src)
-        fb = t is None
-        if fb: t = worker_ai(lines, src)
-        t = t or lines
-        return [x or y for x, y in zip(t, lines)], fb
-    with ThreadPoolExecutor(3) as ex:  # 三批并发，掩盖单次请求的延迟
-        res = list(ex.map(one, batches))
-    return [x for r, _ in res for x in r], sum(f for _, f in res)
+    lines = [s["src"] for s in segs]; out = [None] * len(lines); used = 0
+    for p in PROVIDERS:
+        todo = [i for i in range(len(lines)) if not good(out[i], src)]
+        if not todo: break
+        chunks = [todo[i:i + 30] for i in range(0, len(todo), 30)]
+        with ThreadPoolExecutor(2) as ex:  # 两批并发，少撞每分钟限额
+            res = list(ex.map(lambda c: p([lines[i] for i in c], src), chunks))
+        for c, r in zip(chunks, res):
+            for i, t in zip(c, r or []):
+                if good(t, src): out[i] = t
+        used += 1
+    left = [i for i in range(len(lines)) if not good(out[i], src)]
+    if len(left) > max(2, len(lines) * 0.02):  # 不再悄悄留原文：太多没译就算失败，下次重跑
+        raise RuntimeError(f"{len(left)}/{len(lines)} 句没能翻译（{FAILS}）")
+    return [out[i] or lines[i] for i in range(len(lines))], used - 1
 
 def send_backup(it, srt):
     # 用 Bot API 把字幕作为回复发到视频消息下备份；Otter bot 自己发的消息不会触发网盘 webhook
@@ -290,20 +337,21 @@ while (job := q.get()) is not None:
         segs, lang = transcribe(wav)
         if not segs:  # 无对白也存一条占位，免得每次重跑都重新下载
             segs, lang = [{"start": 0.0, "end": 3.0, "src": "（无对白）"}], TARGET
-        zh, fb = (translate(segs, lang) if lang != TARGET else ([s["src"] for s in segs], 0))
+        need = lang != TARGET or any(KANA.search(s["src"]) for s in segs)  # 识别成中文但夹着日语，也要翻译
+        zh, fb = (translate(segs, lang if lang != TARGET else "ja") if need else ([s["src"] for s in segs], 0))
         zh = [T2S.convert(t) for t in zh]  # 统一成简体
         srt = "".join(f"{n}\\n{ts(s['start'])} --> {ts(s['end'])}\\n{t}\\n\\n" for n, (s, t) in enumerate(zip(segs, zh), 1))
         r = requests.put(f"{DRIVE}/subs/internal/save/" + requests.utils.quote(it["key"], safe=""), headers=H,
                          json={"srt": srt, "count": len(segs), "lang": lang, "tgt": TARGET}, timeout=60)
         r.raise_for_status()
         tgok = send_backup(it, srt) if SEND_TO_TELEGRAM else False
-        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，回退 Workers AI {fb} 批，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
+        ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，动用备用 {fb} 级，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
         fail += 1; print("  ✗", str(e)[:200])
     finally:
         if wav and os.path.exists(wav): os.remove(wav)
 dl.terminate()
-print(f"完成 {ok} 部，失败 {fail} 部")"""),
+print(f"完成 {ok} 部，失败 {fail} 部"); print("翻译失败原因：", FAILS or "无")"""),
 ]
 
 nb = {"nbformat": 4, "nbformat_minor": 5, "cells": cells,
