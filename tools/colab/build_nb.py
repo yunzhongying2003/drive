@@ -17,8 +17,8 @@ md("""# OtterHub 历史视频批量字幕（Colab 免费 GPU）
 | `TG_API_ID` / `TG_API_HASH` | my.telegram.org 申请的 API ID / Hash |
 | `OTTER_BOT_TOKEN` | @golookdown_bot 的 token |
 | `SUBS_BATCH_TOKEN` | 批量口令（与网盘环境变量相同） |
-| `GEMINI_API_KEY` | aistudio.google.com 申请的免费 key |
-| `SENSENOVA_API_KEY` | 可选：商汤日日新 key（token.sensenova.cn），Gemini 失败时接手 |
+| `GEMINI_API_KEY` | 可选：只在打开 USE_API 时用 |
+| `SENSENOVA_API_KEY` | 可选：只在打开 USE_API 时用 |
 
 然后「全部运行」。中途断开没关系，重新运行会自动跳过已完成的视频。按 Colab 规定，运行期间请保持页面打开。"""),
 code(open(__file__.rsplit("/",1)[0] + "/cell1.py" if "/" in __file__ else "cell1.py").read().rstrip("\n")),
@@ -29,8 +29,9 @@ WHISPER_MODEL = "large-v3"  #@param ["large-v3", "large-v3-turbo"]
 MAX_VIDEOS = 50  #@param {type:"integer"}
 VAD_THRESHOLD = 0.35  #@param {type:"number"}
 SEND_TO_TELEGRAM = True  #@param {type:"boolean"}
-LOCAL_MT = True  #@param {type:"boolean"}
-# LOCAL_MT：日语句子被在线模型拒绝时，用 GPU 本地跑 SakuraLLM GalTransl-4B 兜底（首次用到时下载约 4 GB）
+USE_API = False  #@param {type:"boolean"}
+# 翻译默认全用本地模型（GPU）：日语 SakuraLLM GalTransl-4B，英语/韩语 Qwen3-4B-Instruct；首次用到时各下载约 3.3 GB。
+# USE_API 打开后才会在本地失败时再试 Gemini / 日日新 / Workers AI。
 
 from google.colab import userdata
 def _get(k):
@@ -202,7 +203,8 @@ def pick_models():
     lite = [n for n in names if "flash-lite" in n and "preview" not in n][:1]
     gemma = sorted([n for n in names if n.startswith("gemma-4")], key=lambda n: "a4b" not in n)
     return (lite + gemma) or names[:1]
-MODELS = pick_models(); print("翻译模型：", MODELS[:3])
+MODELS = pick_models() if USE_API and S.get("GEMINI_API_KEY") else []
+if MODELS: print("在线备用模型：", MODELS[:3])
 DEAD = set()  # 今天额度已用完的模型
 SAFE = [{"category": c, "threshold": "BLOCK_NONE"} for c in
         ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]]
@@ -274,12 +276,13 @@ import threading, subprocess, glob, tarfile
 LLAMA_REL = "b13731"
 SAKURA = ("SakuraLLM/GalTransl-v4-4B-2601", "Galtransl-v4-4B-2601.gguf")  # CC BY-NC-SA 4.0，仅限非商用
 SAKURA_SYS = "你是一个视觉小说翻译模型，可以通顺地使用给定的术语表以指定的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，注意不要混淆使役态和被动态的主语和宾语，不要擅自添加原文中没有的特殊符号，也不要擅自增加或减少换行。"
-_llm_lock = threading.Lock(); _llm = {"ok": None}
-def llm_up():
+QWEN = ("unsloth/Qwen3-4B-Instruct-2507-GGUF", "Qwen3-4B-Instruct-2507-Q6_K.gguf")  # 英语、韩语用（Apache-2.0）
+_llm_lock = threading.Lock(); _llm = {}
+def llm_up(name, repo_file, port):
     with _llm_lock:
-        if _llm["ok"] is not None: return _llm["ok"]
+        if name in _llm: return _llm[name]
         try:
-            print("  启动本地翻译模型（首次约 2–3 分钟）…", flush=True)
+            print(f"  启动本地翻译模型 {name}（首次约 2–3 分钟）…", flush=True)
             base = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_REL}/"
             for f in [f"llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz", f"cudart-llama-{LLAMA_REL}-bin-ubuntu-cuda-12.8-x64.tar.gz"]:
                 p = "/content/" + f
@@ -291,20 +294,20 @@ def llm_up():
             srv = glob.glob("/content/llama/*/llama-server")[0]
             libs = ":".join(sorted({os.path.dirname(x) for x in glob.glob("/content/llama/*/*.so*")}))
             from huggingface_hub import hf_hub_download
-            model = hf_hub_download(*SAKURA)
+            model = hf_hub_download(*repo_file)
             env = dict(os.environ, LD_LIBRARY_PATH=libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
-            subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", "8099"],
-                             stdout=open("/content/llama.log", "w"), stderr=subprocess.STDOUT, env=env)
+            subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", str(port)],
+                             stdout=open(f"/content/llama-{name}.log", "w"), stderr=subprocess.STDOUT, env=env)
             for _ in range(180):
                 try:
-                    if requests.get("http://127.0.0.1:8099/health", timeout=2).ok: _llm["ok"] = True; break
+                    if requests.get(f"http://127.0.0.1:{port}/health", timeout=2).ok: _llm[name] = True; break
                 except requests.RequestException: pass
                 time.sleep(1)
-            else: raise RuntimeError("超时，见 /content/llama.log")
-            print("  本地翻译模型就绪", flush=True)
+            else: raise RuntimeError(f"超时，见 /content/llama-{name}.log")
+            print(f"  本地翻译模型 {name} 就绪", flush=True)
         except Exception as e:
-            print("  本地翻译模型启动失败：", str(e)[:200], flush=True); _llm["ok"] = False
-        return _llm["ok"]
+            print(f"  本地翻译模型 {name} 启动失败：", str(e)[:200], flush=True); _llm[name] = False
+        return _llm[name]
 
 def sakura_chunk(lines):
     r = requests.post("http://127.0.0.1:8099/v1/chat/completions", timeout=120, json={
@@ -316,7 +319,7 @@ def sakura_chunk(lines):
     return out if len(out) == len(lines) else None
 
 def sakura(lines, src):
-    if src != "ja" or not LOCAL_MT or not llm_up(): return None
+    if src != "ja" or not llm_up("sakura", SAKURA, 8099): return None
     res = []
     for i in range(0, len(lines), 8):  # 官方建议每次 7–10 句
         part = lines[i:i + 8]
@@ -331,6 +334,16 @@ def sakura(lines, src):
         res += got
     return res
 
+def qwen(lines, src):
+    if src == "ja" or not llm_up("qwen", QWEN, 8100): return None
+    try:
+        r = requests.post("http://127.0.0.1:8100/v1/chat/completions", timeout=180, json={
+            "messages": [{"role": "user", "content": prompt_of(lines, src)}],
+            "temperature": 0.3, "max_tokens": 4000})
+        return parse(r.json()["choices"][0]["message"]["content"], len(lines))
+    except Exception:
+        why("本地 Qwen 异常"); return None
+
 def worker_ai(lines, src):
     try:
         r = requests.post(f"{DRIVE}/subs/internal/translate", headers=H, json={"lines": lines, "src": src, "tgt": TARGET}, timeout=180)
@@ -339,9 +352,11 @@ def worker_ai(lines, src):
     except Exception:
         why("Workers AI 异常"); return None
 
-# 顺序：Flash-Lite → 日日新 → 本地 Sakura（仅日语）→ Gemma → Workers AI；每一级只补上一级没译好的行
-PROVIDERS = ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova, sakura]
-             + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
+# 顺序：本地模型（日语 Sakura，其他 Qwen）；USE_API 打开时再依次试 Flash-Lite → 日日新 → Gemma → Workers AI
+PROVIDERS = [sakura, qwen]
+if USE_API:
+    PROVIDERS += ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova]
+                  + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
 
 def good(t, src):
     return bool(t) and not KANA.search(t)
