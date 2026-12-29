@@ -48,6 +48,22 @@ items = sorted(P["items"], key=lambda x: x["size"])[:MAX_VIDEOS]
 print(f"视频 {P['total']} 部，已有字幕 {P['done']} 部，待处理 {len(P['items'])} 部；本次处理 {len(items)} 部")"""),
 code("""#@title 3. 识别、翻译、保存（可中断，重跑会跳过已完成）
 import os, re, sys, glob, subprocess, time, threading, queue, json
+# 再预载一次第 1 格装的 CUDA 12 库（会话重启后只跑这一格也不会报 libcublas.so.12 找不到）
+import ctypes
+_libs = []
+for _d in glob.glob("/usr/local/lib/python3*/dist-packages/nvidia/*/lib"):
+    _libs += [f for f in glob.glob(_d + "/lib*.so*") if any(k in f for k in ("cublas", "cudnn"))]
+    os.environ["LD_LIBRARY_PATH"] = _d + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+if not _libs:
+    raise RuntimeError("没找到 cuBLAS/cuDNN：请先运行第 1 格（会话重启后要从第 1 格开始）")
+_left = sorted(set(_libs))
+for _ in range(6):
+    _fail = []
+    for _f in _left:
+        try: ctypes.CDLL(_f, mode=ctypes.RTLD_GLOBAL)
+        except OSError: _fail.append(_f)
+    if len(_fail) == len(_left): break
+    _left = _fail
 from faster_whisper import WhisperModel, BatchedInferencePipeline
 
 print("加载识别模型（首次需下载约 3GB，几分钟）…", flush=True)
@@ -448,7 +464,7 @@ while (job := q.get()) is not None:
         ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，动用备用 {fb} 级，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
         fail += 1; print("  ✗", str(e)[:200])
-        if "CUDA" in str(e) or "cuda" in str(e):  # 显存出错后 GPU 状态已坏，后面的都会失败
+        if any(k in str(e).lower() for k in ("cuda", "cublas", "cudnn")):  # GPU 或其库出错后，后面的都会失败
             print("GPU 出错，已停止。请点「运行时 → 断开连接并删除运行时」后重新全部运行，会从这部继续。", flush=True)
             break
     finally:
