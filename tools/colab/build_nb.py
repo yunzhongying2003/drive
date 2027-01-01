@@ -191,7 +191,7 @@ def split_cues(words, max_chars=18, max_dur=5.0, gap=0.6):
             merged.append(c)
     return merged
 
-ALLOWED = ["ja", "zh", "en", "ko"]  # 只在这几种语言里选，避免误判成爪哇语之类
+ALLOWED = ["ja", "zh", "en", "ko", "ru", "es", "it", "fr", "de", "pt"]  # 只在这几种语言里选，避免误判成爪哇语、新挪威语之类
 def transcribe(wav):
     audio = load_wav(wav)
     kw = dict(batch_size=8,  # T4 只有 15 GB，还要给本地翻译模型留显存
@@ -225,10 +225,13 @@ if MODELS: print("在线备用模型：", MODELS[:3])
 DEAD = set()  # 今天额度已用完的模型
 SAFE = [{"category": c, "threshold": "BLOCK_NONE"} for c in
         ["HARM_CATEGORY_HARASSMENT", "HARM_CATEGORY_HATE_SPEECH", "HARM_CATEGORY_SEXUALLY_EXPLICIT", "HARM_CATEGORY_DANGEROUS_CONTENT"]]
-LANG = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文"}
+LANG = {"ja": "日语", "en": "英语", "ko": "韩语", "zh": "中文", "ru": "俄语", "es": "西班牙语",
+        "it": "意大利语", "fr": "法语", "de": "德语", "pt": "葡萄牙语"}
 
 NOTE = re.compile(r"\\s*[（(](?:Assuming|Note|注|Translation|译注)[^)）]*[)）]")
 KANA = re.compile(r"[\\u3040-\\u30ff\\uac00-\\ud7af]")  # 假名、韩文：译文里出现就算没译
+HAN = re.compile(r"[\\u4e00-\\u9fff]")
+WORD = re.compile(r"[A-Za-z\\u00c0-\\u024f\\u0400-\\u04ff]{3,}")  # 拉丁、西里尔字母的单词
 
 def parse(txt, n):
     got = {}
@@ -394,8 +397,8 @@ if USE_API:
     PROVIDERS += ([lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[:1]] + [sensenova]
                   + [lambda l, s, m=m: gemini_one(m, l, s) for m in MODELS[1:2]] + [worker_ai])
 
-def good(t, src):
-    return bool(t) and not KANA.search(t)
+def good(t, src):  # 没有一个汉字、却有外文单词，说明原样没译
+    return bool(t) and not KANA.search(t) and (HAN.search(t) or not WORD.search(t))
 
 from concurrent.futures import ThreadPoolExecutor
 def translate(segs, src):
