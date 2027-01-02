@@ -48,6 +48,12 @@ items = sorted(P["items"], key=lambda x: x["size"])[:MAX_VIDEOS]
 print(f"视频 {P['total']} 部，已有字幕 {P['done']} 部，待处理 {len(P['items'])} 部；本次处理 {len(items)} 部")"""),
 code("""#@title 3. 识别、翻译、保存（可中断，重跑会跳过已完成）
 import os, re, sys, glob, subprocess, time, threading, queue, json
+def gpu_ok():  # 有 GPU 且能正常响应
+    try: return subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=20).stdout.strip().startswith("GPU")
+    except Exception: return False
+NO_GPU = "没有可用的 GPU（Colab 的 GPU 额度可能已用完），已停止。等额度恢复后，在「运行时 → 更改运行时类型」选 T4 GPU 再全部运行，会从没做完的那部继续。"
+if not gpu_ok():
+    raise SystemExit(NO_GPU)
 # 再预载一次第 1 格装的 CUDA 12 库（会话重启后只跑这一格也不会报 libcublas.so.12 找不到）
 import ctypes
 _libs = []
@@ -358,7 +364,9 @@ def sakura(lines, src):
     for i in range(0, len(lines), 8):  # 官方建议每次 7–10 句
         part = lines[i:i + 8]
         try: got = sakura_chunk(part)
-        except Exception: got = None
+        except Exception:
+            if not gpu_ok(): raise GpuGone(NO_GPU)
+            got = None
         if got is None:  # 行数对不上就逐句翻
             got = []
             for t in part:
@@ -387,9 +395,12 @@ def qwen_try(lines, src):
             _qwen_err_shown.add(k); print(f"  本地 Qwen 出错（{k}）：{str(e)[:160]}", flush=True)
         return None
 
+class GpuGone(RuntimeError): pass
+
 def qwen(lines, src):
     if src == "ja" or not llm_up("qwen", QWEN, 8100): return None
     out = qwen_try(lines, src)
+    if out is None and not gpu_ok(): raise GpuGone(NO_GPU)
     if out is None:  # 出错：确认服务还活着（死了就重启），再拆成小批重试
         if not llm_up("qwen", QWEN, 8100): return None
         out = []
@@ -471,6 +482,10 @@ threading.Thread(target=prefetch, daemon=True).start()
 ok = fail = 0
 while (job := q.get()) is not None:
     it, wav, err = job; t0 = time.time()
+    if not gpu_ok():
+        print(NO_GPU, flush=True)
+        if wav and os.path.exists(wav): os.remove(wav)
+        break
     print(f"▶ {it['name']}（{it['size']/2**30:.2f} GB）")
     try:
         if err: raise err
@@ -487,6 +502,9 @@ while (job := q.get()) is not None:
         tgok = send_backup(it, srt) if SEND_TO_TELEGRAM else False
         ok += 1; print(f"  ✓ {len(segs)} 句，{lang}，动用备用 {fb} 级，{'已备份到 Telegram，' if tgok else ''}{time.time()-t0:.0f}s")
     except Exception as e:
+        if isinstance(e, GpuGone) or not gpu_ok():  # GPU 没了：这部不算失败，直接停
+            print("  ✗ 中途失去 GPU。" + NO_GPU, flush=True)
+            break
         fail += 1; print("  ✗", str(e)[:200])
         if any(k in str(e).lower() for k in ("cuda", "cublas", "cudnn")):  # GPU 或其库出错后，后面的都会失败
             print("GPU 出错，已停止。请点「运行时 → 断开连接并删除运行时」后重新全部运行，会从这部继续。", flush=True)
