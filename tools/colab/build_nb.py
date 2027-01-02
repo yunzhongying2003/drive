@@ -309,7 +309,10 @@ def llm_stop(name):
 
 def llm_up(name, repo_file, port):
     with _llm_lock:
-        if _llm.get(name): return True
+        p = _procs.get(name)
+        if _llm.get(name) and p and p.poll() is None: return True
+        if _llm.get(name):  # 进程已退出（显存不足、崩溃等），重新拉起
+            print(f"  本地翻译模型 {name} 已退出，重启…", flush=True); _procs.pop(name, None); _llm.pop(name, None)
         if name in _llm and not _llm[name]: return False
         for other in [n for n in list(_procs) if n != name]: llm_stop(other)  # 同时只留一个本地模型，省显存
         try:
@@ -327,7 +330,7 @@ def llm_up(name, repo_file, port):
             from huggingface_hub import hf_hub_download
             model = hf_hub_download(*repo_file)
             env = dict(os.environ, LD_LIBRARY_PATH=libs + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
-            _procs[name] = subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "4096", "-np", "2", "--host", "127.0.0.1", "--port", str(port)],
+            _procs[name] = subprocess.Popen([srv, "-m", model, "-ngl", "99", "-c", "8192", "-np", "2", "--host", "127.0.0.1", "--port", str(port)],
                              stdout=open(f"/content/llama-{name}.log", "w"), stderr=subprocess.STDOUT, env=env)
             for _ in range(180):
                 try:
@@ -369,13 +372,29 @@ QWEN_SYS = "你是专业字幕译者。把用户给的每一行字幕忠实翻�
 def qwen_call(lines, src):
     r = requests.post("http://127.0.0.1:8100/v1/chat/completions", timeout=180, json={
         "messages": [{"role": "system", "content": QWEN_SYS}, {"role": "user", "content": prompt_of(lines, src)}],
-        "temperature": 0.3, "max_tokens": 4000})
-    return parse(r.json()["choices"][0]["message"]["content"], len(lines))
+        "temperature": 0.3, "max_tokens": 2000})
+    j = r.json()
+    if "choices" not in j: raise RuntimeError(str(j.get("error", j))[:160])
+    return parse(j["choices"][0]["message"]["content"], len(lines))
+
+_qwen_err_shown = set()
+def qwen_try(lines, src):
+    try: return qwen_call(lines, src)
+    except Exception as e:
+        k = type(e).__name__
+        why(f"本地 Qwen 异常:{k}")
+        if k not in _qwen_err_shown:
+            _qwen_err_shown.add(k); print(f"  本地 Qwen 出错（{k}）：{str(e)[:160]}", flush=True)
+        return None
 
 def qwen(lines, src):
     if src == "ja" or not llm_up("qwen", QWEN, 8100): return None
-    try: out = qwen_call(lines, src)
-    except Exception: why("本地 Qwen 异常"); return None
+    out = qwen_try(lines, src)
+    if out is None:  # 出错：确认服务还活着（死了就重启），再拆成小批重试
+        if not llm_up("qwen", QWEN, 8100): return None
+        out = []
+        for k in range(0, len(lines), 8):
+            out += qwen_try(lines[k:k + 8], src) or [None] * len(lines[k:k + 8])
     for i, t in enumerate(out):  # 漏掉或没译的行逐句再试一次
         if not good(t, src):
             try: out[i] = qwen_call([lines[i]], src)[0]
@@ -403,6 +422,7 @@ def good(t, src):  # 没有一个汉字、却有外文单词，说明原样没�
 from concurrent.futures import ThreadPoolExecutor
 def translate(segs, src):
     lines = [s["src"] for s in segs]; out = [None] * len(lines); used = 0
+    before = dict(FAILS)
     for p in PROVIDERS:
         todo = [i for i in range(len(lines)) if not good(out[i], src)]
         if not todo: break
@@ -416,7 +436,8 @@ def translate(segs, src):
     left = [i for i in range(len(lines)) if not good(out[i], src)]
     if left: print("  没译的句子示例：", [lines[i] for i in left[:5]], flush=True)
     if len(left) > max(2, len(lines) * 0.02):  # 不再悄悄留原文：太多没译就算失败，下次重跑
-        raise RuntimeError(f"{len(left)}/{len(lines)} 句没能翻译（{FAILS}）")
+        mine = {k: v - before.get(k, 0) for k, v in FAILS.items() if v - before.get(k, 0)}
+        raise RuntimeError(f"{len(left)}/{len(lines)} 句没能翻译（本片：{mine}）")
     return [out[i] or lines[i] for i in range(len(lines))], used - 1
 
 def send_backup(it, srt):
